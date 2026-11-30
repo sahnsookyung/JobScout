@@ -98,7 +98,7 @@ jobs:
         # github/codeql-action/upload-sarif v4.39.4 — verified 2026-11-24.
         # Skipped on fork PRs: the GITHUB_TOKEN in that context lacks security-events:write.
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934
         with:
           sarif_file: grype.sarif
           category: grype
