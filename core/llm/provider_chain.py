@@ -222,18 +222,23 @@ def sanitized_provider_config(entry: LlmJudgeProviderRuntimeConfig) -> dict[str,
     }
 
 
-def build_match_judge_provider(config: LlmJudgeRuntimeConfig) -> LLMProvider | None:
+def build_match_judge_provider(
+    config: LlmJudgeRuntimeConfig, *, single_attempt: bool = False,
+) -> LLMProvider | None:
     entries = configured_provider_entries(config)
     if not entries:
         return None
     candidates: list[LLMProviderCandidate] = []
     for entry in entries:
+        runtime = runtime_config_from_provider_entry(entry)
+        if single_attempt:
+            runtime.retry_max_attempts = 1
         candidates.append(
             LLMProviderCandidate(
                 name=str(entry.name or entry.provider),
                 provider_name=str(entry.provider),
                 model=str(entry.model or ""),
-                provider=build_llm_provider(runtime_config_from_provider_entry(entry)),
+                provider=build_llm_provider(runtime),
                 requests_per_minute=(
                     int(entry.requests_per_minute)
                     if entry.requests_per_minute is not None

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from core.config_loader import (
     LlmJudgeProviderRuntimeConfig,
+    LlmJudgeRuntimeConfig,
     ResumeGenerationConfig,
 )
+from core.llm.provider_chain import build_match_judge_provider
 from core.resume_variants.llm_generator import (
     EvidenceGroundedResumeGenerator,
     build_resume_llm_generator,
@@ -330,6 +333,28 @@ def test_prompt_prioritizes_covered_requirements_and_preserves_unicode() -> None
     assert '"type":"required"' in payload_text
     assert "Covered preferred tooling" not in payload_text
     assert "Uncovered Kubernetes" not in payload_text
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(60, 20), (5, 5)])
+def test_resume_timeout_does_not_change_background_review_retries(
+    configured: int, expected: int,
+) -> None:
+    config = _config()
+    config.runtime.timeout_seconds = configured
+    config.runtime.rate_limit_max_wait_seconds = 90
+    with patch("core.llm.provider_chain.build_llm_provider") as factory:
+        generator = build_resume_llm_generator(config)
+        assert generator is not None
+        tailoring = factory.call_args.args[0]
+        assert tailoring.timeout_seconds == expected
+        assert tailoring.retry_max_attempts == 1
+        assert generator.provider._candidates[0].rate_limit_max_wait_seconds == 0
+
+        reviewer = build_match_judge_provider(LlmJudgeRuntimeConfig(providers=[config.runtime]))
+        review = factory.call_args.args[0]
+        assert review.timeout_seconds == configured
+        assert review.retry_max_attempts is None
+        assert reviewer._candidates[0].rate_limit_max_wait_seconds == 90
 
 
 def test_builder_returns_none_when_nvidia_credentials_are_absent() -> None:

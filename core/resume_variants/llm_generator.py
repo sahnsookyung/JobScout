@@ -17,6 +17,10 @@ from core.config_loader import (
 from core.llm.interfaces import LLMProvider
 from core.llm.provider_chain import build_match_judge_provider
 
+# The browser waits 30 seconds for the synchronous POST. Leave time to
+# validate, persist and return the evidence-based draft if tailoring stalls.
+RESUME_TAILORING_TIMEOUT_SECONDS = 20
+
 RESUME_TAILORING_SYSTEM_PROMPT = """
 You are an expert resume editor. Tailor an existing resume to a target job while
 preserving factual accuracy and applicant-tracking-system readability.
@@ -152,7 +156,13 @@ def build_resume_llm_generator(
     """Build the configured resume generator, or None when it is unavailable."""
     if not config.enabled:
         return None
-    provider = build_match_judge_provider(LlmJudgeRuntimeConfig(providers=[config.runtime]))
+    runtime = config.runtime.model_copy(update={
+        "timeout_seconds": min(config.runtime.timeout_seconds, RESUME_TAILORING_TIMEOUT_SECONDS),
+        "rate_limit_max_wait_seconds": 0,
+    })
+    provider = build_match_judge_provider(
+        LlmJudgeRuntimeConfig(providers=[runtime]), single_attempt=True,
+    )
     if provider is None:
         return None
     return EvidenceGroundedResumeGenerator(provider=provider, config=config)
