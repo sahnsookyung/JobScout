@@ -60,7 +60,7 @@ class ScheduleConfig(BaseModel):
 
 
 class OrchestratorConfig(BaseModel):
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str = Field(default="redis://localhost:6379/0", repr=False, exclude=True)
     orchestration_ttl: int = Field(default=3600, ge=1)
     listener_timeout_seconds: int = Field(default=300, ge=1)
     scraper_interval_hours: float = Field(default=6.0, gt=0)
@@ -84,12 +84,12 @@ class OrchestratorConfig(BaseModel):
 
 
 class DatabaseConfig(BaseModel):
-    url: str
+    url: str = Field(repr=False, exclude=True)
 
 
 class JobSpyConfig(BaseModel):
     url: str
-    api_token: Optional[str] = None
+    api_token: Optional[str] = Field(default=None, repr=False, exclude=True)
     poll_interval_seconds: int = 10
     job_timeout_seconds: int = 300
     request_timeout_seconds: int = 30
@@ -124,9 +124,9 @@ class JobExtractionRoutingConfig(BaseModel):
 class LlmConfig(BaseModel):
     provider: Literal["openai_compatible"] = "openai_compatible"
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
-    api_secret: Optional[str] = None
-    extraction_headers: Optional[Dict[str, str]] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    extraction_headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     extraction_model: Optional[str] = "gpt-4o-mini"
     extraction_max_output_tokens: int = Field(default=DEFAULT_LLM_MAX_OUTPUT_TOKENS, ge=1)
     extraction_labels: Optional[List[str]] = None
@@ -138,9 +138,9 @@ class LlmConfig(BaseModel):
     embedding_requests_per_minute: int = Field(default=10, ge=1, le=40)
     extraction_temperature: float = 0.0
     embedding_base_url: Optional[str] = None
-    embedding_api_key: Optional[str] = None
-    embedding_api_secret: Optional[str] = None
-    embedding_headers: Optional[Dict[str, str]] = None
+    embedding_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    embedding_api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    embedding_headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     job_routing: JobExtractionRoutingConfig = Field(default_factory=JobExtractionRoutingConfig)
 
 
@@ -148,9 +148,9 @@ class PreferenceModelConfig(BaseModel):
     enabled: bool = True
     provider: Literal["openai_compatible"] = "openai_compatible"
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
-    api_secret: Optional[str] = None
-    headers: Optional[Dict[str, str]] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     model: Optional[str] = None
     temperature: float = 0.0
     timeout_seconds: int = 30
@@ -160,9 +160,9 @@ class PreferenceModelConfig(BaseModel):
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1024
     embedding_base_url: Optional[str] = None
-    embedding_api_key: Optional[str] = None
-    embedding_api_secret: Optional[str] = None
-    embedding_headers: Optional[Dict[str, str]] = None
+    embedding_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    embedding_api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    embedding_headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     top_n_default: int = Field(default=25, ge=1)
     top_n_min: int = Field(default=1, ge=1)
     top_n_max: int = Field(default=100, ge=1)
@@ -301,10 +301,9 @@ def _validate_llm_judge_provider_base_url(
     expected_host = _expected_llm_judge_base_host(provider)
     if not expected_host:
         return
-    actual_host = (urlparse(str(base_url or "")).hostname or "").lower()
-    if actual_host and actual_host != expected_host:
+    if _base_url_host(str(base_url or "")) != expected_host:
         raise ValueError(
-            f"{field_path}.base_url host must be {expected_host} when "
+            f"{field_path}.base_url host must be {expected_host} over HTTPS when "
             f"{field_path}.provider is '{provider}'. Use provider='openai_compatible' "
             "for a custom proxy endpoint."
         )
@@ -313,13 +312,15 @@ def _validate_llm_judge_provider_base_url(
 class LlmJudgeProviderRuntimeConfig(BaseModel):
     """One ordered provider candidate for match-level LLM judging."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     name: Optional[str] = None
     provider: LlmJudgeProviderChainProvider = "openai_compatible"
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
     api_key_env: Optional[str] = None
-    api_secret: Optional[str] = None
-    headers: Optional[Dict[str, str]] = None
+    api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     model: Optional[str] = None
     temperature: float = 0.0
     timeout_seconds: int = 60
@@ -464,11 +465,13 @@ def _default_llm_judge_provider_chain() -> List[LlmJudgeProviderRuntimeConfig]:
 class LlmJudgeRuntimeConfig(BaseModel):
     """OpenAI-compatible runtime used only for match-level LLM judging."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     provider: LlmJudgeProvider = "openai_compatible"
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
-    api_secret: Optional[str] = None
-    headers: Optional[Dict[str, str]] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     model: Optional[str] = None
     temperature: float = 0.0
     timeout_seconds: int = 60
@@ -490,6 +493,11 @@ class LlmJudgeRuntimeConfig(BaseModel):
                 self.model = CEREBRAS_DEFAULT_MODEL
             if self.structured_output_mode == "auto":
                 self.structured_output_mode = "json_object"
+        _validate_llm_judge_provider_base_url(
+            provider=self.provider,
+            base_url=self.base_url,
+            field_path="matching.llm_judge.runtime",
+        )
         if int(self.timeout_seconds) <= 0:
             raise ValueError("matching.llm_judge.runtime.timeout_seconds must be positive")
         if int(self.max_input_tokens) <= 0:
@@ -680,7 +688,7 @@ class SemanticFitCrossEncoderLocalConfig(BaseModel):
 class SemanticFitCrossEncoderRemoteConfig(BaseModel):
     enabled: bool = False
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
     model: str = "fit-cross-encoder-v1"
     timeout_ms: int = 1500
     max_batch_size: int = 64
@@ -712,9 +720,9 @@ class SemanticFitLlmConfig(BaseModel):
     enabled: bool = False
     provider: Literal["openai_compatible"] = "openai_compatible"
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
-    api_secret: Optional[str] = None
-    headers: Optional[Dict[str, str]] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     model: str = "gpt-4o-mini"
     temperature: float = 0.0
     timeout_seconds: int = 20
@@ -931,7 +939,7 @@ class NotificationChannelConfig(BaseModel):
     """Configuration for a single notification channel."""
 
     enabled: bool = True
-    recipient: Optional[str] = None
+    recipient: Optional[str] = Field(default=None, repr=False, exclude=True)
 
 
 class NotificationSmtpConfig(BaseModel):
@@ -939,8 +947,8 @@ class NotificationSmtpConfig(BaseModel):
 
     server: Optional[str] = None
     port: int = 587
-    username: Optional[str] = None
-    password: Optional[str] = None
+    username: Optional[str] = Field(default=None, repr=False, exclude=True)
+    password: Optional[str] = Field(default=None, repr=False, exclude=True)
     use_tls: bool = True
     from_email: Optional[str] = None
 
@@ -958,10 +966,10 @@ class NotificationConfig(BaseModel):
     deduplication_enabled: bool = True
     resend_interval_hours: int = 24
     use_async_queue: bool = True
-    redis_url: Optional[str] = None
+    redis_url: Optional[str] = Field(default=None, repr=False, exclude=True)
     rate_limit_max_wait_seconds: int = 300
     dry_run: bool = False
-    telegram_bot_token: Optional[str] = None
+    telegram_bot_token: Optional[str] = Field(default=None, repr=False, exclude=True)
     smtp: NotificationSmtpConfig = Field(default_factory=NotificationSmtpConfig)
 
 
@@ -1011,10 +1019,12 @@ class RankingConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     database: DatabaseConfig
     jobspy: Optional[JobSpyConfig] = None
     etl: Optional[EtlConfig] = EtlConfig()
-    matching: Optional[MatchingConfig] = MatchingConfig()
+    matching: Optional[MatchingConfig] = Field(default_factory=MatchingConfig)
     orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
     preferences: PreferencesConfig = Field(default_factory=PreferencesConfig)
     ranking: RankingConfig = Field(default_factory=RankingConfig)
@@ -1319,7 +1329,12 @@ def _get_nested(data: Dict[str, Any], keys: Sequence[str]) -> Any:
 
 
 def _base_url_host(base_url: str) -> str:
-    return (urlparse(base_url).hostname or "").lower()
+    """Only trust a canonical HTTPS authority for vendor credentials."""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or parsed.netloc.lower() not in {host, f"{host}:443"}:
+        return ""
+    return host
 
 
 def _apply_llm_judge_provider_api_key_override(data: Dict[str, Any]) -> None:
@@ -1353,6 +1368,9 @@ def _apply_llm_judge_provider_api_key_override(data: Dict[str, Any]) -> None:
         provider_api_key = os.environ.get("CEREBRAS_API_KEY")
     elif base_url_host == "api.groq.com":
         provider_api_key = os.environ.get("GROQ_API_KEY")
+    elif base_url:
+        # A custom endpoint requires a dedicated key. Never infer one from an alias.
+        return
     elif provider == "nvidia":
         provider_api_key = os.environ.get("NVIDIA_API_KEY")
     elif provider == "cerebras":

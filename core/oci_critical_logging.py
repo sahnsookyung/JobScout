@@ -17,13 +17,16 @@ _SAFE_KEY = re.compile(r"[^a-zA-Z0-9_.-]+")
 _SAFE_SERVICE = re.compile(r"[^a-zA-Z0-9_-]+")
 _SENSITIVE_KEY_PARTS = (
     "api_key",
+    "apikey",
     "authorization",
     "body",
     "content",
     "cookie",
     "credential",
     "description",
+    "dsn",
     "email",
+    "header",
     "job_description",
     "password",
     "prompt",
@@ -32,6 +35,7 @@ _SENSITIVE_KEY_PARTS = (
     "secret",
     "token",
     "url",
+    "webhook",
 )
 
 
@@ -95,8 +99,12 @@ def _sanitize_value(value: Any) -> Any:
 def _sanitize_fields(fields: dict[str, Any]) -> dict[str, Any]:
     sanitized: dict[str, Any] = {}
     for raw_key, raw_value in fields.items():
+        # Critical events have scalar fields. Never stringify nested payloads,
+        # exceptions or objects that can expose unfiltered credentials.
+        if raw_value is not None and not isinstance(raw_value, (str, int, float, bool)):
+            continue
         key = _sanitize_key(raw_key)
-        if _is_sensitive_key(key):
+        if _is_sensitive_key(key.replace("-", "_").replace(".", "_")):
             continue
         sanitized[key] = _sanitize_value(raw_value)
     return sanitized

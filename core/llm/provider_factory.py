@@ -20,9 +20,9 @@ from core.llm.openai_service import OpenAIService
 class RuntimeLLMConfig(BaseModel):
     provider: Literal["openai_compatible", "groq", "cerebras"] = "openai_compatible"
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
-    api_secret: Optional[str] = None
-    headers: Optional[Dict[str, str]] = None
+    api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
     model: Optional[str] = None
     temperature: float = 0.0
     top_p: Optional[float] = Field(default=None, gt=0, le=1)
@@ -38,9 +38,9 @@ class RuntimeLLMConfig(BaseModel):
     embedding_timeout_seconds: int = 60
     embedding_requests_per_minute: int = 10
     embedding_base_url: Optional[str] = None
-    embedding_api_key: Optional[str] = None
-    embedding_api_secret: Optional[str] = None
-    embedding_headers: Optional[Dict[str, str]] = None
+    embedding_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    embedding_api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)
+    embedding_headers: Optional[Dict[str, str]] = Field(default=None, repr=False, exclude=True)
 
 
 def runtime_llm_config_from_etl(config: LlmConfig) -> RuntimeLLMConfig:
