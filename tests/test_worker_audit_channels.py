@@ -11,6 +11,7 @@ import requests
 
 from notification import channels
 from notification.exceptions import NotificationConfigurationError, TransientNotificationError
+from notification.runtime_config import NotificationRuntimeConfig, NotificationSmtpRuntimeConfig
 from notification.worker import _redact_redis_url
 
 
@@ -78,6 +79,32 @@ def test_smtp_requires_verified_tls_and_bounds_connection(
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname
     assert smtp.call_args.kwargs["timeout"] > 0
+
+
+def test_plaintext_smtp_never_attempts_login(
+    transport: MagicMock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    smtp = MagicMock()
+    monkeypatch.setattr(channels.smtplib, "SMTP", smtp)
+    config = channels.get_notification_runtime_config().smtp
+    config.use_tls = False
+    config.username = "user"
+    config.password = "private"
+    channel = channels.EmailChannel()
+    assert not channel.validate_config()
+    with pytest.raises(NotificationConfigurationError):
+        channel.send("recipient@example.org", "Subject", "Body", {})
+    smtp.assert_not_called()
+
+
+def test_notification_runtime_repr_omits_secrets() -> None:
+    smtp = NotificationSmtpRuntimeConfig("smtp.example.org", 587, "private-user", "private-pw", True, None)
+    config = NotificationRuntimeConfig(
+        "redis://:private-pw@localhost", "https://example.org", 300, False, "private-token",
+        smtp, {"webhook": {"recipient": "private-link"}},
+    )
+    assert "private" not in repr(smtp)
+    assert "private" not in repr(config)
 
 
 def test_channel_file_resolves_symlinks(

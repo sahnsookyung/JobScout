@@ -483,7 +483,7 @@ class EmailChannel(NotificationChannel):
 
         username = smtp_config.username
         password = smtp_config.password
-        return bool(username) == bool(password)
+        return bool(username) == bool(password) and (not username or smtp_config.use_tls)
     
     def send(self, recipient: str, subject: str, body: str, metadata: Dict[str, Any]) -> bool:
         if _is_dry_run_mode():
@@ -507,6 +507,8 @@ class EmailChannel(NotificationChannel):
                 raise NotificationConfigurationError(
                     "Email not configured — SMTP_USERNAME and SMTP_PASSWORD must both be set"
                 )
+            if username and not use_tls:
+                raise NotificationConfigurationError("SMTP authentication requires TLS")
             
             # Check for rich job notification content
             job_contents = metadata.get('job_contents', [])

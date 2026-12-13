@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Dict, Optional
 
@@ -34,21 +34,21 @@ def _as_bool(value: Any, default: bool) -> bool:
 class NotificationSmtpRuntimeConfig:
     server: Optional[str]
     port: int
-    username: str
-    password: str
+    username: str = field(repr=False)
+    password: str = field(repr=False)
     use_tls: bool
-    from_email: Optional[str]
+    from_email: Optional[str] = field(repr=False)
 
 
 @dataclass(frozen=True)
 class NotificationRuntimeConfig:
-    redis_url: str
+    redis_url: str = field(repr=False)
     base_url: str
     rate_limit_max_wait_seconds: int
     dry_run: bool
-    telegram_bot_token: str
+    telegram_bot_token: str = field(repr=False)
     smtp: NotificationSmtpRuntimeConfig
-    channels: Dict[str, Any]
+    channels: Dict[str, Any] = field(repr=False)
 
 
 def _resolve_legacy_recipient_env(channel_type: str) -> str | None:

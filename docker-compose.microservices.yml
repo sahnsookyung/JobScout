@@ -20,6 +20,8 @@ x-service-common: &service-common
     - REDIS_URL=redis://:${REDIS_PASSWORD:-jobscoutredis}@redis:6379/0
     - SMTP_SERVER=mailpit
     - SMTP_PORT=1025
+    - SMTP_USERNAME=
+    - SMTP_PASSWORD=
     - SMTP_USE_TLS=false
     - FROM_EMAIL=noreply@jobscout.local
     - ETL_LLM_EXTRACTION_BASE_URL=${ETL_LLM_EXTRACTION_BASE_URL:-http://host.docker.internal:11434/v1}

@@ -26,6 +26,8 @@ services:
       - REDIS_URL=redis://:${REDIS_PASSWORD:-jobscoutredis}@redis:6379/0
       - SMTP_SERVER=mailpit
       - SMTP_PORT=1025
+      - SMTP_USERNAME=
+      - SMTP_PASSWORD=
       - SMTP_USE_TLS=false
       - FROM_EMAIL=noreply@jobscout.local
       - INTERNAL_EXTRACTION_URL=http://extraction:8081
