@@ -404,7 +404,7 @@ def test_retry_llm_queue_returns_enqueued_count_and_status():
     ):
         status, enqueued = service.retry_llm_queue(limit=25)
 
-    enqueue.assert_called_once_with(limit=25)
+    enqueue.assert_called_once_with(limit=25, enqueue_reason="operator_retry")
     assert enqueued == 7
     assert status["queue"] == "llm_evaluations"
 

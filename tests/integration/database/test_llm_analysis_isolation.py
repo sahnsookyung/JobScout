@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session
 
+from core import llm_evaluation_queue as tasks
 from core.config_loader import LlmJudgeRuntimeConfig, MatchLlmJudgeConfig
 from core.llm_evaluation import LlmJudgeCooldownError, MatchLlmEvaluationService, evaluation_public_dict
 from core.llm_evaluation_queue import _claim_evaluation_for_execution, enqueue_stale_or_retryable_evaluations
@@ -115,6 +116,53 @@ def test_provider_cooldown_blocks_manual_and_worker_retries(analysis_db: Session
         assert evaluation_public_dict(result)["retry_after_seconds"] == 0
         assert _claim_evaluation_for_execution(str(result.id), owner_id=owner)
     provider.extract_structured_data.assert_called_once()
+
+
+def test_exhausted_review_requires_manual_retry_after_cooldown(analysis_db: Session) -> None:
+    db = analysis_db
+    owner = uuid4()
+    match = _create_match(db, JobPost(
+        title="Analyst", company="Fixture", canonical_fingerprint=str(uuid4()),
+    ), owner)
+    provider = Mock(spec=["extract_structured_data"])
+    error = RuntimeError("rate limited")
+    error.status_code = 429
+    error.response = SimpleNamespace(headers={"retry-after": "120"})
+    provider.extract_structured_data.side_effect = error
+    evaluation = _judge(db, provider).generate_for_match(match.id, owner_id=owner).evaluation
+    connection = db.connection()
+    job = SimpleNamespace(retries_left=0, connection=Mock())
+
+    def worker_session() -> Session:
+        return Session(connection, join_transaction_mode="create_savepoint")
+
+    with (
+        patch.object(tasks, "SessionLocal", worker_session),
+        patch.object(tasks, "get_current_job", return_value=job),
+        patch.object(tasks, "get_llm_evaluation_queue_pause_status", return_value={}),
+        patch.object(tasks, "_claim_evaluation_for_execution", return_value=True),
+        patch.object(tasks, "MatchLlmEvaluationService") as service,
+        patch.object(tasks, "_release_public_task_slot_safely") as release,
+        patch.object(tasks, "enqueue_llm_evaluation") as enqueue,
+    ):
+        service.return_value.resume_pending_evaluation.return_value = evaluation
+        with pytest.raises(tasks.RetryableLlmEvaluationError):
+            tasks.process_llm_evaluation_task(str(evaluation.id), owner_id=str(owner))
+        release.assert_called_once_with(str(evaluation.id), job.connection)
+        db.refresh(evaluation)
+        response = evaluation_public_dict(evaluation)
+        assert response["queue_state"] == "retry_exhausted"
+        assert "Automatic retries have stopped" in response["provider_status_message"]
+        assert response["retryable"]
+        tasks.enqueue_stale_or_retryable_evaluations(enqueue_reason="operator_retry")
+        assert all(call.args[0] != evaluation.id for call in enqueue.call_args_list)
+        expired = datetime.now(timezone.utc) - timedelta(minutes=2)
+        evaluation.analysis = {"queue": {"queue_state": "retry_exhausted", "next_retry_at": expired.isoformat()}}
+        db.flush()
+        tasks.enqueue_stale_or_retryable_evaluations()
+        assert all(call.args[0] != evaluation.id for call in enqueue.call_args_list)
+        tasks.enqueue_stale_or_retryable_evaluations(enqueue_reason="operator_retry")
+        assert any(call.args[0] == evaluation.id for call in enqueue.call_args_list)
 
 
 def test_selection_and_analysis_isolated_for_identical_inputs(analysis_db: Session) -> None:

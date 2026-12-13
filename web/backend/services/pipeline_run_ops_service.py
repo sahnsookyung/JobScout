@@ -267,7 +267,7 @@ class PipelineRunOpsService:
         return self.llm_queue_status()
 
     def retry_llm_queue(self, *, limit: int = 100) -> tuple[dict[str, Any], int]:
-        enqueued = enqueue_stale_or_retryable_evaluations(limit=limit)
+        enqueued = enqueue_stale_or_retryable_evaluations(limit=limit, enqueue_reason="operator_retry")
         record_llm_evaluation_queue_operator_action("retry")
         return self.llm_queue_status(), enqueued
 

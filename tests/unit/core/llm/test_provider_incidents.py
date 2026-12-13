@@ -207,4 +207,4 @@ def test_retry_after_reaches_evaluation_and_rq_without_shortening_configured_del
     monkeypatch.setattr(llm_evaluation_queue, "MatchLlmEvaluationService", Mock(return_value=worker))
     with pytest.raises(llm_evaluation_queue.RetryableLlmEvaluationError):
         llm_evaluation_queue.process_llm_evaluation_task("id")
-    assert job.retry_intervals == [120, 300, 900]
+    assert job.retry_intervals == [121, 300, 900]  # RQ floors timestamps to whole seconds.

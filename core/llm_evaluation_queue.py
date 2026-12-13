@@ -225,6 +225,7 @@ def _update_evaluation_queue_metadata(
     enqueue_reason: str | None = None,
     queue_job_id: str | None = None,
     queue_state: str | None = None,
+    queued_at: datetime | None = None,
     next_retry_at: datetime | None = None,
     retry_after_seconds: int | float | None = None,
     provider_status_message: str | None = None,
@@ -243,7 +244,7 @@ def _update_evaluation_queue_metadata(
         "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
         "retry_after_seconds": retry_after_seconds,
         "provider_status_message": provider_status_message,
-        "queued_at": datetime.now(timezone.utc).isoformat() if queue_job_id else None,
+        "queued_at": (queued_at or datetime.now(timezone.utc)).isoformat() if queue_job_id else None,
     }
     updates = {key: value for key, value in updates.items() if value is not None}
     if not updates:
@@ -263,6 +264,11 @@ def _update_evaluation_queue_metadata(
             )
             evaluation = db.execute(stmt).scalar_one_or_none()
             if evaluation is None:
+                return
+            if queue_state == "retry_exhausted" and evaluation.status != LLM_EVALUATION_FAILED:
+                return
+            # Fast workers can finish before the producer gets this row lock.
+            if queued_at and evaluation.completed_at and evaluation.completed_at >= queued_at:
                 return
             analysis = dict(evaluation.analysis) if isinstance(evaluation.analysis, dict) else {}
             existing_queue_metadata = analysis.get("queue")
@@ -598,6 +604,7 @@ def enqueue_llm_evaluation(
 ) -> str | None:
     """Return the job ID, or None when a sweep skips an active job."""
     q = queue or _queue()
+    queued_at = datetime.now(timezone.utc)
     # A web startup sweep and a worker can discover the same row concurrently.
     with q.connection.lock(f"jobscout:enqueue:{_job_id(evaluation_id)}", timeout=30, blocking_timeout=5):
         job_id = _enqueue_unique(
@@ -616,6 +623,7 @@ def enqueue_llm_evaluation(
         enqueue_reason=enqueue_reason,
         queue_job_id=job_id,
         queue_state="queued",
+        queued_at=queued_at,
         owner_id=owner_id,
         tenant_id=tenant_id,
     )
@@ -810,6 +818,31 @@ def process_llm_evaluation_task(
     tenant_id: str | None = None,
 ) -> str:
     """RQ task entrypoint for match-level LLM judge execution."""
+    try:
+        return _run_evaluation_task(evaluation_id, provider_payload, truncation, owner_id, tenant_id)
+    except Exception:
+        job = get_current_job()
+        if job is not None and not job.retries_left:
+            # Leave the row manually retryable. A sweep must not start another
+            # full round of RQ retries or hold the owner's slot indefinitely.
+            _release_public_task_slot_safely(evaluation_id, job.connection)
+            _update_evaluation_queue_metadata(
+                evaluation_id,
+                queue_state="retry_exhausted",
+                owner_id=owner_id,
+                tenant_id=tenant_id,
+            )
+            logger.warning("Automatic retries exhausted for LLM evaluation %s", evaluation_id)
+        raise
+
+
+def _run_evaluation_task(
+    evaluation_id: str,
+    provider_payload: dict[str, Any] | None,
+    truncation: dict[str, Any] | None,
+    owner_id: str | None,
+    tenant_id: str | None,
+) -> str:
     pause_status = get_llm_evaluation_queue_pause_status()
     if pause_status.get("paused"):
         _schedule_paused_evaluation_retry(
@@ -853,7 +886,9 @@ def process_llm_evaluation_task(
                     # shorten the configured backoff or consume a second retry.
                     intervals = list(job.retry_intervals or [0])
                     index = max(len(intervals) - job.retries_left, 0)
-                    intervals[index] = max(intervals[index], wait)
+                    # RQ rounds scheduled timestamps down to whole seconds.
+                    # An early delivery would fail the database cooldown check.
+                    intervals[index] = max(intervals[index], wait + 1)
                     job.retry_intervals = intervals
                 error_code = getattr(evaluation, "error_code", None) or "retryable_failure"
                 raise RetryableLlmEvaluationError(
@@ -862,7 +897,7 @@ def process_llm_evaluation_task(
             _release_public_task_slot_safely(evaluation_id)
             return str(getattr(evaluation, "id", evaluation_id))
         except RetryableLlmEvaluationError:
-            logger.warning("LLM evaluation %s failed retryably; RQ will retry", evaluation_id)
+            logger.warning("LLM evaluation %s failed retryably", evaluation_id)
             raise
         except Exception:
             db.rollback()
@@ -954,6 +989,13 @@ def enqueue_stale_or_retryable_evaluations(
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(minutes=stale_after_minutes)
     queue = _queue()
+    retryable = and_(
+        LlmMatchEvaluation.status == LLM_EVALUATION_FAILED,
+        LlmMatchEvaluation.retryable.is_(True),
+    )
+    if enqueue_reason != "operator_retry":
+        state = LlmMatchEvaluation.analysis["queue"]["queue_state"].astext
+        retryable = and_(retryable, func.coalesce(state, "") != "retry_exhausted")
     enqueued = 0
     page_size = max(int(limit), 1)
     page_count = max(int(max_pages), 1)
@@ -981,10 +1023,7 @@ def enqueue_stale_or_retryable_evaluations(
                                 LlmMatchEvaluation.started_at <= cutoff,
                             ),
                         ),
-                        and_(
-                            LlmMatchEvaluation.status == LLM_EVALUATION_FAILED,
-                            LlmMatchEvaluation.retryable.is_(True),
-                        ),
+                        retryable,
                     ),
                 )
                 .order_by(LlmMatchEvaluation.created_at.asc(), LlmMatchEvaluation.id.asc())

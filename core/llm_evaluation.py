@@ -2261,6 +2261,8 @@ def evaluation_public_dict(evaluation: LlmMatchEvaluation) -> dict[str, Any]:
         }.get(evaluation.error_code, provider_status_message or (
             "This review failed and can be queued again." if evaluation.retryable else "This review could not be completed."
         ))
+        if queue_metadata.get("queue_state") == "retry_exhausted" and evaluation.retryable:
+            provider_status_message += " Automatic retries have stopped. Retry manually after the provider recovers."
     score_quality = score_quality_metadata(evaluation.llm_score, evaluation.verdict)
     if isinstance(effectiveness.get("score_quality"), dict):
         score_quality = effectiveness["score_quality"]
