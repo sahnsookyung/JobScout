@@ -19,6 +19,7 @@ import { useJobs } from '@/hooks/useJobs';
 import { jobsApi } from '@/services/jobsApi';
 import { pipelineApi } from '@/services/pipelineApi';
 import { pipelineRunsApi } from '@/services/pipelineRunsApi';
+import { NvidiaModelAlternatives } from './NvidiaModelAlternatives';
 import type {
     JobInventoryItem,
     JobLifecycleStatus,
@@ -703,6 +704,7 @@ function LlmQueueHealth({
                     })}
                 </ol>
             ) : null}
+            <NvidiaModelAlternatives providerStatus={providerStatus} canaryResult={canaryResult} />
         </div>
     );
 }

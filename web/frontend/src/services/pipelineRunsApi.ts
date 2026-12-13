@@ -20,6 +20,24 @@ export interface GetPipelineRunsParams {
     view?: 'compact' | 'detail';
 }
 
+export interface ModelAdvice {
+    task: 'review' | 'extraction' | 'resume';
+    model: string;
+    enabled: boolean;
+    listed: boolean | null;
+    recently_unavailable?: boolean;
+    candidates: Array<{
+        model: string;
+        reason: 'higher_version' | 'same_family' | 'alternative';
+    }>;
+}
+
+export interface CatalogReport {
+    status: 'current' | 'stale' | 'unavailable';
+    checked_at: string | null;
+    models: ModelAdvice[];
+}
+
 export const pipelineRunsApi = {
     getPipelineRuns: (params: GetPipelineRunsParams = {}) =>
         apiClient.get<PipelineRunsResponse>('/pipeline-runs', { params }),
@@ -55,6 +73,9 @@ export const pipelineRunsApi = {
 
     getLlmProviderStatus: () =>
         apiClient.get<LlmProviderStatusResponse>('/pipeline-runs/llm-evaluations/providers'),
+
+    getLlmProviderAlternatives: (signal: AbortSignal) =>
+        apiClient.get<CatalogReport>('/pipeline-runs/llm-evaluations/providers/alternatives', { signal }),
 
     runLlmProviderCanaries: () =>
         apiClient.post<LlmProviderCanaryResponse>('/pipeline-runs/llm-evaluations/providers/canary'),

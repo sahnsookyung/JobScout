@@ -54,6 +54,9 @@ vi.mock('@/services/pipelineRunsApi', () => ({
         resumeLlmEvaluationQueue: mockResumeLlmEvaluationQueue,
         retryLlmEvaluationQueue: mockRetryLlmEvaluationQueue,
         getLlmProviderStatus: mockGetLlmProviderStatus,
+        getLlmProviderAlternatives: vi.fn().mockResolvedValue({ data: {
+            status: 'current', checked_at: null, models: [],
+        } }),
         runLlmProviderCanaries: mockRunLlmProviderCanaries,
         resetLlmProviderCircuit: mockResetLlmProviderCircuit,
     },
