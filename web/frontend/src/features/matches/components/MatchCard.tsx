@@ -2,7 +2,8 @@ import React from 'react';
 import { Building2, Eye, EyeOff, MapPin, Sparkles, Wifi } from 'lucide-react';
 import type { MatchSummary } from '@/types/api';
 import { formatScore } from '@/utils/formatters';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 import { matchesApi } from '@/services/matchesApi';
 import { toast } from '@/components/ui/Toast';
 
@@ -80,7 +81,7 @@ function llmOrderingLabel(match: MatchSummary): string | null {
 export const MatchCard: React.FC<MatchCardProps> = ({ match, onSelect, featured = false }) => {
     const queryClient = useQueryClient();
 
-    const toggleHiddenMutation = useMutation({
+    const toggleHiddenMutation = usePrivateMutation({
         mutationFn: (matchId: string) => matchesApi.toggleHidden(matchId),
         onSuccess: (response, matchId) => {
             const newlyHidden = response?.data?.is_hidden;

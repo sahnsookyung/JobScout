@@ -6,9 +6,11 @@
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { PolicyPanel } from '../PolicyPanel';
 import { PreferenceRankingSettings } from '@/features/preferences/components/PreferenceRankingSettings';
+import { clearPrivateQueryCache } from '@/services/queryClient';
 
 vi.mock('@/hooks/usePolicy');
-vi.mock('@tanstack/react-query', () => ({
+vi.mock('@tanstack/react-query', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@tanstack/react-query')>(),
     useQuery: () => ({
         data: {
             queued: 0,
@@ -395,6 +397,18 @@ describe('PolicyPanel', () => {
                     balanced_w_fit: 0.65,
                 }),
             );
+        });
+
+        it('discards a pending ranking change when a different session opens', () => {
+            const updatePolicy = vi.fn();
+            mockUsePolicy.mockReturnValue({ ...defaultHook, updatePolicy });
+            const { unmount } = render(<PreferenceRankingSettings />);
+            fireEvent.change(screen.getByLabelText(/default order/i), {
+                target: { value: 'fit_first' },
+            });
+            clearPrivateQueryCache();
+            unmount();
+            expect(updatePolicy).not.toHaveBeenCalled();
         });
 
         it('flushes a pending ranking change when the settings close', () => {

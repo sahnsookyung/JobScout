@@ -10,6 +10,7 @@ import { usePipeline } from '@/hooks/usePipeline';
 import { usePolicy } from '@/hooks/usePolicy';
 import { useStats } from '@/hooks/useStats';
 import { pipelineApi } from '@/services/pipelineApi';
+import { clearPrivateQueryCache } from '@/services/queryClient';
 
 vi.mock('@/features/auth/useAuth');
 vi.mock('@/hooks/usePipeline');
@@ -371,6 +372,22 @@ describe('DashboardControls', () => {
 
             expect(screen.getByText('my-resume.json')).toBeInTheDocument();
             expect(toast.success).toHaveBeenCalledWith('Resume uploaded successfully');
+        });
+
+        it.each([true, false])('ignores late upload feedback after sign-out (success=%s)', async (success) => {
+            mockUploadResume.mockImplementationOnce(async () => {
+                clearPrivateQueryCache();
+                if (!success) throw new Error('Previous user upload failed');
+                return { alreadyExists: false, message: 'Previous user upload completed' };
+            });
+            render(<DashboardControls includeManagementSections={false} />, { wrapper: createWrapper() });
+            const file = new File(['{}'], 'private.json', { type: 'application/json' });
+            await userEvent.upload(screen.getByTestId('resume-file-input'), file);
+
+            expect(mockUploadResume).toHaveBeenCalledWith(file);
+            expect(screen.queryByText('private.json')).not.toBeInTheDocument();
+            expect(toast.success).not.toHaveBeenCalled();
+            expect(toast.error).not.toHaveBeenCalled();
         });
 
         it('shows upload failures with the new toast copy', async () => {

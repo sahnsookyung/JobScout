@@ -7,6 +7,7 @@ import { renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { usePipeline } from '../usePipeline';
 import { pipelineApi } from '@/services/pipelineApi';
+import { clearPrivateQueryCache } from '@/services/queryClient';
 
 vi.mock('@/services/pipelineApi', () => ({
     pipelineApi: {
@@ -87,6 +88,43 @@ describe('usePipeline', () => {
                 wrapper: createWrapper(),
             });
             expect(result.current.isLoading).toBe(true);
+        });
+    });
+
+    describe('workspace changes', () => {
+        it('stops before saving or uploading a file when the session changes during preflight', async () => {
+            const { saveResume } = await import('@/utils/indexedDB');
+            vi.mocked(pipelineApi.preflightResume).mockImplementationOnce(async () => {
+                clearPrivateQueryCache();
+                return { data: { status: 'upload_required' } } as never;
+            });
+            const { result } = renderHook(() => usePipeline(), { wrapper: createWrapper() });
+            await act(async () => {
+                const upload = result.current.uploadResume(new File(['private'], 'resume.pdf'));
+                await expect(upload).rejects.toMatchObject({ name: 'AbortError' });
+            });
+
+            expect(saveResume).not.toHaveBeenCalled();
+            expect(pipelineApi.uploadResume).not.toHaveBeenCalled();
+        });
+
+        it('does not send a cached resume to another workspace if the user switches during a read', async () => {
+            const { getResumeHash, getResume } = await import('@/utils/indexedDB');
+            vi.mocked(getResumeHash).mockResolvedValueOnce('stored-hash');
+            vi.mocked(getResume).mockImplementationOnce(async () => {
+                clearPrivateQueryCache();
+                return new Blob(['private']);
+            });
+            const { result } = renderHook(() => usePipeline(), { wrapper: createWrapper() });
+            const onError = vi.fn();
+            await act(async () => {
+                await result.current.runPipeline(onError);
+            });
+
+            expect(getResume).toHaveBeenCalledWith('stored-hash');
+            expect(pipelineApi.uploadResume).not.toHaveBeenCalled();
+            expect(pipelineApi.runMatching).not.toHaveBeenCalled();
+            expect(onError).not.toHaveBeenCalled();
         });
     });
 

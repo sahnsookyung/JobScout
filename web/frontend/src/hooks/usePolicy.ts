@@ -1,4 +1,5 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 import { configApi } from '@/services/configApi';
 import type { PolicyConfig, PolicyPreset, PolicyUpdatePayload } from '@/types/api';
 import { POLICY_PRESET_VALUES } from '@/utils/constants';
@@ -21,7 +22,7 @@ export const usePolicy = () => {
         },
     });
 
-    const updateMutation = useMutation({
+    const updateMutation = usePrivateMutation({
         mutationFn: (policy: PolicyUpdatePayload) => configApi.updatePolicy(policy),
         onMutate: async (nextPolicy): Promise<PolicyMutationContext> => {
             await queryClient.cancelQueries({ queryKey: policyQueryKey });
@@ -54,7 +55,7 @@ export const usePolicy = () => {
         },
     });
 
-    const presetMutation = useMutation({
+    const presetMutation = usePrivateMutation({
         mutationFn: (preset: PolicyPreset) => configApi.applyPreset(preset),
         onMutate: async (preset): Promise<PolicyMutationContext> => {
             await queryClient.cancelQueries({ queryKey: policyQueryKey });

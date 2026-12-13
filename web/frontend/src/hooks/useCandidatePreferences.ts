@@ -1,4 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 
 import { candidatePreferencesApi } from '@/services/candidatePreferencesApi';
 import type { CandidatePreferences, CandidatePreferencesUpdateRequest } from '@/types/api';
@@ -14,7 +15,7 @@ export const useCandidatePreferences = () => {
         },
     });
 
-    const updateMutation = useMutation({
+    const updateMutation = usePrivateMutation({
         mutationFn: (payload: CandidatePreferencesUpdateRequest) =>
             candidatePreferencesApi.updatePreferences(payload),
         onSuccess: (response) => {

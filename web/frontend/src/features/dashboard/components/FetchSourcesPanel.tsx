@@ -1,4 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, ReactNode, SyntheticEvent } from 'react';
 import {
@@ -1793,7 +1794,7 @@ export function FetchSourcesPanel() {
         staleTime: 5 * 60 * 1000,
         enabled: canLoadProtectedSources,
     });
-    const fetchSourceMutation = useMutation({
+    const fetchSourceMutation = usePrivateMutation({
         mutationFn: async (source: string) => {
             const response = await pipelineApi.fetchSource(source);
             return response.data;
@@ -1850,7 +1851,7 @@ export function FetchSourcesPanel() {
         staleTime: 60 * 1000,
         enabled: canLoadProtectedSources,
     });
-    const discoverUserSourceMutation = useMutation({
+    const discoverUserSourceMutation = usePrivateMutation({
         mutationFn: async (payload: AtsSourceCreateRequest) => {
             const response = await pipelineApi.discoverAtsSources(payload);
             return response.data;
@@ -1874,7 +1875,7 @@ export function FetchSourcesPanel() {
             toast.error(`ATS source check failed: ${message}`);
         },
     });
-    const createUserSourceMutation = useMutation({
+    const createUserSourceMutation = usePrivateMutation({
         mutationFn: async (payload: AtsSourceCreateRequest) => {
             const response = await pipelineApi.createUserAtsSource(payload);
             return response.data;
@@ -1903,7 +1904,7 @@ export function FetchSourcesPanel() {
             toast.error(`ATS source add failed: ${apiErrorMessage(error)}`);
         },
     });
-    const updateUserSourceMutation = useMutation({
+    const updateUserSourceMutation = usePrivateMutation({
         mutationFn: async ({ sourceId, payload }: { sourceId: string; payload: AtsSourceUpdateRequest }) => {
             const response = await pipelineApi.updateUserAtsSource(sourceId, payload);
             return response.data;
@@ -1925,7 +1926,7 @@ export function FetchSourcesPanel() {
             toast.error(`ATS source update failed: ${apiErrorMessage(error)}`);
         },
     });
-    const updateTenantIntegrationMutation = useMutation({
+    const updateTenantIntegrationMutation = usePrivateMutation({
         mutationFn: async ({ integrationId, payload }: { integrationId: string; payload: IntegrationUpdateRequest }) => {
             const response = await pipelineApi.updateCloudIntegration(integrationId, payload);
             return response.data;
@@ -1945,7 +1946,7 @@ export function FetchSourcesPanel() {
             toast.error(`Workspace ATS source update failed: ${apiErrorMessage(error)}`);
         },
     });
-    const deleteUserSourceMutation = useMutation({
+    const deleteUserSourceMutation = usePrivateMutation({
         mutationFn: async (sourceId: string) => {
             await pipelineApi.deleteUserAtsSource(sourceId);
             return sourceId;
@@ -1961,7 +1962,7 @@ export function FetchSourcesPanel() {
             toast.error(`ATS source delete failed: ${apiErrorMessage(error)}`);
         },
     });
-    const deleteTenantIntegrationMutation = useMutation({
+    const deleteTenantIntegrationMutation = usePrivateMutation({
         mutationFn: async (integrationId: string) => {
             await pipelineApi.deleteCloudIntegration(integrationId);
             return integrationId;
@@ -1975,7 +1976,7 @@ export function FetchSourcesPanel() {
             toast.error(`Workspace ATS source delete failed: ${apiErrorMessage(error)}`);
         },
     });
-    const syncUserSourceMutation = useMutation({
+    const syncUserSourceMutation = usePrivateMutation({
         mutationFn: async (sourceId: string) => {
             const response = await pipelineApi.syncUserAtsSource(sourceId, true);
             return response.data;
@@ -1990,7 +1991,7 @@ export function FetchSourcesPanel() {
             toast.error(`ATS source sync failed: ${apiErrorMessage(error)}`);
         },
     });
-    const syncTenantIntegrationMutation = useMutation({
+    const syncTenantIntegrationMutation = usePrivateMutation({
         mutationFn: async (integrationId: string) => {
             const response = await pipelineApi.syncCloudIntegration(integrationId, true);
             return response.data;

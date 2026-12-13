@@ -4,10 +4,12 @@ import { Minus, Plus } from 'lucide-react';
 
 import { usePolicy } from '@/hooks/usePolicy';
 import { pipelineRunsApi } from '@/services/pipelineRunsApi';
+import { privateQuerySignal } from '@/services/queryClient';
 import type { PolicyUpdatePayload, RankingMode } from '@/types/api';
 import { RANKING_MODE_OPTIONS } from '@/utils/constants';
 
 export function PreferenceRankingSettings() {
+    const scope = privateQuerySignal();
     const { policy, isLoading, updatePolicy, updatePolicyAsync, isUpdatingPolicy } = usePolicy();
     const llmQueueStatus = useQuery({
         queryKey: ['llm-evaluation-queue'],
@@ -52,11 +54,11 @@ export function PreferenceRankingSettings() {
         }
         const pendingPolicy = pendingRankingPolicy.current;
         pendingRankingPolicy.current = null;
-        if (pendingPolicy === null) return;
+        if (pendingPolicy === null || scope.aborted) return;
 
         hasUserAdjustedRankingSettings.current = false;
         updatePolicyRef.current(pendingPolicy);
-    }, []);
+    }, [scope]);
 
     const queueRankingPolicyUpdate = useCallback((
         nextRankingMode: RankingMode,

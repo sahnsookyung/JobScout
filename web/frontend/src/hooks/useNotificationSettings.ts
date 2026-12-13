@@ -1,4 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 
 import { notificationSettingsApi } from '@/services/notificationSettingsApi';
 import type {
@@ -18,7 +19,7 @@ export const useNotificationSettings = () => {
         },
     });
 
-    const updateMutation = useMutation({
+    const updateMutation = usePrivateMutation({
         mutationFn: (payload: NotificationSettingsUpdateRequest) =>
             notificationSettingsApi.updateSettings(payload),
         onSuccess: () => {
@@ -26,7 +27,7 @@ export const useNotificationSettings = () => {
         },
     });
 
-    const testMutation = useMutation({
+    const testMutation = usePrivateMutation({
         mutationFn: (payload: NotificationSettingsTestRequest) =>
             notificationSettingsApi.sendTest(payload),
         onSuccess: () => {
@@ -34,7 +35,7 @@ export const useNotificationSettings = () => {
         },
     });
 
-    const emailOverrideMutation = useMutation({
+    const emailOverrideMutation = usePrivateMutation({
         mutationFn: (payload: NotificationEmailOverrideRequest) =>
             notificationSettingsApi.sendEmailOverrideVerification(payload),
         onSuccess: () => {
@@ -42,7 +43,7 @@ export const useNotificationSettings = () => {
         },
     });
 
-    const clearEmailOverrideMutation = useMutation({
+    const clearEmailOverrideMutation = usePrivateMutation({
         mutationFn: () => notificationSettingsApi.clearEmailOverride(),
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['notification-settings'] });

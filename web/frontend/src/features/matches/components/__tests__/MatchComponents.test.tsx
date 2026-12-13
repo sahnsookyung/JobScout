@@ -485,6 +485,25 @@ describe('MatchList', () => {
         });
     });
 
+    it('renders and applies filters in memory when browser storage is unavailable', () => {
+        vi.stubGlobal('localStorage', {
+            getItem: () => { throw new DOMException('Blocked', 'SecurityError'); },
+            setItem: () => { throw new DOMException('Full', 'QuotaExceededError'); },
+        });
+        try {
+            mockUseMatches.mockReturnValue({ data: { matches: [] }, isLoading: false, error: null, refetch: vi.fn() });
+            render(<MatchList onMatchSelect={vi.fn()} />, { wrapper: makeQueryWrapper() });
+            for (const name of ['Hidden', 'Judge boost']) {
+                const toggle = screen.getByRole('checkbox', { name });
+                expect(toggle).not.toBeChecked();
+                fireEvent.click(toggle);
+                expect(toggle).toBeChecked();
+            }
+        } finally {
+            vi.stubGlobal('localStorage', storageMock);
+        }
+    });
+
     it('reads the hidden preference from localStorage', () => {
         storageMock.setItem('jobscout_show_hidden', 'true');
         mockUseMatches.mockReturnValue({ data: { matches: [] }, isLoading: false, error: null, refetch: vi.fn() });
@@ -944,6 +963,25 @@ describe('MatchDetailsModal', () => {
         expect(screen.getByText('Remote')).toBeInTheDocument();
     });
 
+    it('keeps the posting link but hides source controls for ordinary members', () => {
+        mockUseMatchDetails.mockReturnValue({
+            data: makeModalData({
+                job: {
+                    job_id: 'job-1',
+                    source_url: 'https://boards.greenhouse.io/acme/jobs/1',
+                    availability_actions: ['open_posting', 'refresh_unavailable', 'retire'],
+                },
+            }),
+            isLoading: false,
+        });
+        render(<MatchDetailsModal matchId="match-1" onClose={vi.fn()} />, { wrapper: makeQueryWrapper() });
+
+        expect(screen.getByRole('link', { name: /open/i })).toBeInTheDocument();
+        expect(screen.queryByRole('button', {
+            name: /^(refresh|retire|restore|configure ats source)$/i,
+        })).not.toBeInTheDocument();
+    });
+
     it('renders original posting source metadata and refresh action', async () => {
         mockUseMatchDetails.mockReturnValue({
             data: makeModalData({
@@ -963,7 +1001,7 @@ describe('MatchDetailsModal', () => {
             isLoading: false,
         });
 
-        render(<MatchDetailsModal matchId="match-1" onClose={vi.fn()} />, { wrapper: makeQueryWrapper() });
+        render(<MatchDetailsModal canManageJobs matchId="match-1" onClose={vi.fn()} />, { wrapper: makeQueryWrapper() });
 
         expect(screen.getByText('Source and availability')).toBeInTheDocument();
         expect(screen.getByText('greenhouse')).toBeInTheDocument();

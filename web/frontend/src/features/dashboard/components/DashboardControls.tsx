@@ -3,6 +3,7 @@ import { usePipeline } from '@/hooks/usePipeline';
 import { usePolicy } from '@/hooks/usePolicy';
 import { useStats } from '@/hooks/useStats';
 import { toast } from 'sonner';
+import { privateQuerySignal } from '@/services/queryClient';
 import { getResumeFilename } from '@/utils/indexedDB';
 import { RESUME_MAX_SIZE, RESUME_MAX_SIZE_MB } from '@shared/constants';
 import { POLICY_PRESET_VALUES } from '@/utils/constants';
@@ -82,8 +83,10 @@ export const DashboardControls: React.FC<DashboardControlsProps> = ({
             return;
         }
 
+        const scope = privateQuerySignal();
         try {
             const { alreadyExists, message } = await uploadResume(file);
+            if (scope.aborted) return;
             setResumeFilename(file.name);
             if (alreadyExists) {
                 toast.success('This resume is already saved.');
@@ -91,6 +94,7 @@ export const DashboardControls: React.FC<DashboardControlsProps> = ({
                 toast.success(message);
             }
         } catch (error) {
+            if (scope.aborted) return;
             const message = error instanceof Error ? error.message : 'Unknown error';
             toast.error(`Resume upload failed: ${message}`);
         } finally {

@@ -1,6 +1,7 @@
 import React from 'react';
 import { RefreshCw, Sparkles, RotateCcw, Trash2 } from 'lucide-react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -313,7 +314,7 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
         queryClient.invalidateQueries({ queryKey: ['matches'] });
     };
 
-    const generateMutation = useMutation({
+    const generateMutation = usePrivateMutation({
         mutationFn: (force: boolean) => matchesApi.generateLlmEvaluation(matchId, force),
         onSuccess: (response) => {
             queryClient.setQueryData<MatchLlmEvaluationListResponse>(queryKey, (old) => {
@@ -341,7 +342,7 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
         },
     });
 
-    const deleteMutation = useMutation({
+    const deleteMutation = usePrivateMutation({
         mutationFn: (evaluationId: string) => matchesApi.deleteLlmEvaluation(matchId, evaluationId),
         onMutate: async () => {
             await queryClient.cancelQueries({ queryKey });
@@ -365,7 +366,7 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
         },
     });
 
-    const retryMutation = useMutation({
+    const retryMutation = usePrivateMutation({
         mutationFn: (evaluationId: string) => matchesApi.retryLlmEvaluation(matchId, evaluationId),
         onSuccess: (response) => {
             queryClient.setQueryData<MatchLlmEvaluationListResponse>(queryKey, (old) => {

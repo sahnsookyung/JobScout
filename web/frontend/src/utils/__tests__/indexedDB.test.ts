@@ -44,6 +44,16 @@ describe('IndexedDB Resume Storage', () => {
     });
 
     describe('saveResume', () => {
+        it('cannot recreate a cached file after logout and a new login', async () => {
+            const scope = new AbortController();
+            const saving = saveResume(testBlob, testHash, 'private.pdf', scope.signal);
+            scope.abort();
+            setResumeOwnerContext(null);
+            setResumeOwnerContext('test-owner');
+            await expect(saving).rejects.toMatchObject({ name: 'AbortError' });
+            expect(await getResume(testHash)).toBeNull();
+        });
+
         it('should save a resume to IndexedDB', async () => {
             await saveResume(testBlob, testHash);
 

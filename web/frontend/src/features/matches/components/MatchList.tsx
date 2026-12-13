@@ -65,6 +65,22 @@ function rankingModeLabel(mode: RankingMode): string {
     return 'Balanced';
 }
 
+function readDisplayFlag(key: string): boolean {
+    try {
+        return localStorage.getItem(key) === 'true';
+    } catch {
+        return false;
+    }
+}
+
+function saveDisplayFlag(key: string, value: boolean): void {
+    try {
+        localStorage.setItem(key, String(value));
+    } catch {
+        // The filter still works in memory if storage is disabled or full.
+    }
+}
+
 export const MatchList: React.FC<MatchListProps> = ({ onMatchSelect }) => {
     const [status, setStatus] = useState<MatchStatus>('active');
     const [remoteOnly, setRemoteOnly] = useState(false);
@@ -73,14 +89,8 @@ export const MatchList: React.FC<MatchListProps> = ({ onMatchSelect }) => {
     const [allCandidatesOffset, setAllCandidatesOffset] = useState(0);
     const [allCandidates, setAllCandidates] = useState<MatchSummary[]>([]);
     const rankingModeInitialized = useRef(false);
-    const [showHidden, setShowHidden] = useState(() => {
-        const saved = localStorage.getItem('jobscout_show_hidden');
-        return saved === 'true';
-    });
-    const [llmOrderingEnabled, setLlmOrderingEnabled] = useState(() => {
-        const saved = localStorage.getItem('jobscout_llm_ordering');
-        return saved === 'true';
-    });
+    const [showHidden, setShowHidden] = useState(() => readDisplayFlag('jobscout_show_hidden'));
+    const [llmOrderingEnabled, setLlmOrderingEnabled] = useState(() => readDisplayFlag('jobscout_llm_ordering'));
     const { policy } = usePolicy();
 
     useEffect(() => {
@@ -89,13 +99,6 @@ export const MatchList: React.FC<MatchListProps> = ({ onMatchSelect }) => {
             rankingModeInitialized.current = true;
         }
     }, [policy?.active_default_mode]);
-
-    useEffect(() => {
-        localStorage.setItem('jobscout_show_hidden', showHidden.toString());
-    }, [showHidden]);
-    useEffect(() => {
-        localStorage.setItem('jobscout_llm_ordering', llmOrderingEnabled.toString());
-    }, [llmOrderingEnabled]);
 
     const effectivePolicy = policy ?? DEFAULT_POLICY;
     useEffect(() => {
@@ -203,9 +206,15 @@ export const MatchList: React.FC<MatchListProps> = ({ onMatchSelect }) => {
                     setRankingMode(mode);
                 }}
                 showHidden={showHidden}
-                onShowHiddenChange={setShowHidden}
+                onShowHiddenChange={(value) => {
+                    setShowHidden(value);
+                    saveDisplayFlag('jobscout_show_hidden', value);
+                }}
                 llmOrdering={llmOrderingEnabled}
-                onLlmOrderingChange={setLlmOrderingEnabled}
+                onLlmOrderingChange={(value) => {
+                    setLlmOrderingEnabled(value);
+                    saveDisplayFlag('jobscout_llm_ordering', value);
+                }}
                 showAllProcessed={showAllProcessed}
                 onShowAllProcessedChange={setShowAllProcessed}
                 processedCount={processedToggleCount}

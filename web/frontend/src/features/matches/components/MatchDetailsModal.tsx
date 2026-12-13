@@ -1,6 +1,7 @@
 import React from 'react';
 import { Archive, ExternalLink, MapPin, Building2, Laptop, RefreshCw, RotateCcw } from 'lucide-react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 import { ModalShell } from '@/components/ui/ModalShell';
 import { useMatchDetails } from '@/hooks/useMatchDetails';
 import { Badge } from '@/components/ui/Badge';
@@ -13,6 +14,7 @@ import { LlmEvaluationPanel } from './LlmEvaluationPanel';
 
 type MatchDetailsModalProps = Readonly<{
     matchId: string | null;
+    canManageJobs?: boolean;
     onClose: () => void;
 }>;
 
@@ -217,7 +219,11 @@ function formatRelativeAge(value?: string | null): string {
     return `${months}mo ago`;
 }
 
-function OriginalPostingSection({ job, matchId }: Readonly<{ job: any; matchId: string }>) {
+function OriginalPostingSection({ job, matchId, canManageJobs }: Readonly<{
+    job: any;
+    matchId: string;
+    canManageJobs: boolean;
+}>) {
     const queryClient = useQueryClient();
     const [availabilityResult, setAvailabilityResult] = React.useState<any>(null);
     const jobId = typeof job.job_id === 'string' ? job.job_id : null;
@@ -241,7 +247,7 @@ function OriginalPostingSection({ job, matchId }: Readonly<{ job: any; matchId: 
         void queryClient.invalidateQueries({ queryKey: ['stats'] });
     };
 
-    const refreshMutation = useMutation({
+    const refreshMutation = usePrivateMutation({
         mutationFn: async () => {
             if (!jobId) throw new Error('Missing job id.');
             const response = await jobsApi.refreshJobAvailability(jobId);
@@ -268,7 +274,7 @@ function OriginalPostingSection({ job, matchId }: Readonly<{ job: any; matchId: 
         },
     });
 
-    const retireMutation = useMutation({
+    const retireMutation = usePrivateMutation({
         mutationFn: async () => {
             if (!jobId) throw new Error('Missing job id.');
             const response = await jobsApi.retireJob(jobId);
@@ -283,7 +289,7 @@ function OriginalPostingSection({ job, matchId }: Readonly<{ job: any; matchId: 
         },
     });
 
-    const restoreMutation = useMutation({
+    const restoreMutation = usePrivateMutation({
         mutationFn: async () => {
             if (!jobId) throw new Error('Missing job id.');
             const response = await jobsApi.restoreJob(jobId);
@@ -332,48 +338,52 @@ function OriginalPostingSection({ job, matchId }: Readonly<{ job: any; matchId: 
                             Open
                         </a>
                     ) : null}
-                    <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => refreshMutation.mutate()}
-                        disabled={!jobId || refreshMutation.isPending || !actions.has('refresh_availability')}
-                        title={
-                            actions.has('refresh_availability')
-                                ? 'Check this posting through source sync'
-                                : refreshDisabledByPolicy
-                                    ? 'Refresh is disabled for this source in this deployment'
-                                    : 'Refresh is unavailable for this source'
-                        }
-                        isLoading={refreshMutation.isPending}
-                    >
-                        <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                        Refresh
-                    </Button>
-                    {actions.has('restore') ? (
-                        <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => restoreMutation.mutate()}
-                            disabled={!jobId || restoreMutation.isPending}
-                            isLoading={restoreMutation.isPending}
-                        >
-                            <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                            Restore
-                        </Button>
-                    ) : (
-                        <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            onClick={onRetire}
-                            disabled={!jobId || retireMutation.isPending}
-                            isLoading={retireMutation.isPending}
-                        >
-                            <Archive className="h-4 w-4" aria-hidden="true" />
-                            Retire
-                        </Button>
+                    {canManageJobs && (
+                        <>
+                            <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => refreshMutation.mutate()}
+                                disabled={!jobId || refreshMutation.isPending || !actions.has('refresh_availability')}
+                                title={
+                                    actions.has('refresh_availability')
+                                        ? 'Check this posting through source sync'
+                                        : refreshDisabledByPolicy
+                                            ? 'Refresh is disabled for this source in this deployment'
+                                            : 'Refresh is unavailable for this source'
+                                }
+                                isLoading={refreshMutation.isPending}
+                            >
+                                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                                Refresh
+                            </Button>
+                            {actions.has('restore') ? (
+                                <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    onClick={() => restoreMutation.mutate()}
+                                    disabled={!jobId || restoreMutation.isPending}
+                                    isLoading={restoreMutation.isPending}
+                                >
+                                    <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                                    Restore
+                                </Button>
+                            ) : (
+                                <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    onClick={onRetire}
+                                    disabled={!jobId || retireMutation.isPending}
+                                    isLoading={retireMutation.isPending}
+                                >
+                                    <Archive className="h-4 w-4" aria-hidden="true" />
+                                    Retire
+                                </Button>
+                            )}
+                        </>
                     )}
                 </div>
             </div>
@@ -407,7 +417,7 @@ function OriginalPostingSection({ job, matchId }: Readonly<{ job: any; matchId: 
                 First seen {formatDateTime(job.source_first_seen_at ?? job.first_seen_at)} · {metadataLabel(job.availability_reason)}
             </p>
 
-            {(refreshMessage || refreshDisabledByPolicy || refreshUnavailable) && (
+            {canManageJobs && (refreshMessage || refreshDisabledByPolicy || refreshUnavailable) && (
                 <div className="mt-3 border-l-2 border-warn/60 pl-3 text-[13px] leading-relaxed text-ink-soft">
                     {refreshMessage ? <p>{refreshMessage}</p> : null}
                     {refreshDisabledByPolicy ? (
@@ -723,14 +733,19 @@ function JobDescriptionSection({ job }: Readonly<{ job: any }>) {
     );
 }
 
-function ModalBody({ isLoading, data, matchId }: Readonly<{ isLoading: boolean; data: any; matchId: string }>) {
+function ModalBody({ isLoading, data, matchId, canManageJobs }: Readonly<{
+    isLoading: boolean;
+    data: any;
+    matchId: string;
+    canManageJobs: boolean;
+}>) {
     if (isLoading) return <LoadingState />;
     if (!data) return <ErrorState message="Failed to load match details" />;
 
     return (
         <div className="space-y-10">
             <JobInfoSection job={data.job} />
-            <OriginalPostingSection job={data.job} matchId={matchId} />
+            <OriginalPostingSection job={data.job} matchId={matchId} canManageJobs={canManageJobs} />
             <ScoresSection match={data.match} />
             <LlmEvaluationPanel
                 matchId={matchId}
@@ -743,7 +758,9 @@ function ModalBody({ isLoading, data, matchId }: Readonly<{ isLoading: boolean; 
     );
 }
 
-export const MatchDetailsModal: React.FC<MatchDetailsModalProps> = ({ matchId, onClose }) => {
+export const MatchDetailsModal: React.FC<MatchDetailsModalProps> = ({
+    matchId, onClose, canManageJobs = false,
+}) => {
     const activeMatchId = matchId;
     const isOpen = Boolean(activeMatchId);
 
@@ -761,7 +778,7 @@ export const MatchDetailsModal: React.FC<MatchDetailsModalProps> = ({ matchId, o
             closeLabel="Close match details"
             maxWidth="max-w-5xl"
         >
-            <ModalBody isLoading={isLoading} data={data} matchId={activeMatchId} />
+            <ModalBody isLoading={isLoading} data={data} matchId={activeMatchId} canManageJobs={canManageJobs} />
         </ModalShell>
     );
 };

@@ -142,11 +142,19 @@ function openDB(cleanupOwner = ownerId()): Promise<IDBDatabase> {
   });
 }
 
-export async function saveResume(file: Blob, hash: string, filename?: string): Promise<void> {
+export async function saveResume(file: Blob, hash: string, filename?: string, scope?: AbortSignal): Promise<void> {
   const owner = ownerId();
-  await deleteOwnerResumes(owner);
   const db = await openDB(owner);
+  // Keep replacement in one transaction, ordered before any later sign-out cleanup.
+  scope?.throwIfAborted();
   const store = getStore(db, 'readwrite');
+  const keys = await requestToPromise(store.getAllKeys(), 'Failed to list saved resumes');
+  scope?.throwIfAborted();
+  for (const key of keys) {
+    if (typeof key === 'string' && key.startsWith(`${owner}:`) && key !== resumeKey(hash, owner)) {
+      store.delete(key);
+    }
+  }
   const entry: ResumeEntry = {
     key: resumeKey(hash, owner),
     owner_id: owner,
@@ -157,7 +165,6 @@ export async function saveResume(file: Blob, hash: string, filename?: string): P
   };
 
   await requestToPromise(store.put(entry), `Failed to save resume ${hash}`);
-  await cleanupOldEntries(db, owner);
 }
 
 export async function getResume(hash: string): Promise<Blob | null> {

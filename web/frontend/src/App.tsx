@@ -48,19 +48,32 @@ function LazyContentFallback({
     );
 }
 
-function AppContent() {
+function AppWorkspace() {
     const { user } = useAuth();
+    const localBypass = !user && !import.meta.env.PROD && !import.meta.env.VITE_GOOGLE_CLIENT_ID
+        && String(import.meta.env.VITE_AUTH_REQUIRED ?? '').toLowerCase() !== 'true';
+
+    return (
+        <QueryClientProvider client={queryClient}>
+            <AppContent canManageJobs={localBypass || user?.is_platform_admin === true} />
+        </QueryClientProvider>
+    );
+}
+
+function AppContent({ canManageJobs }: Readonly<{ canManageJobs: boolean }>) {
     const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
     const [activeTab, setActiveTab] = useState<WorkspaceTab>('jobs');
+    const showManagement = canManageJobs && activeTab === 'management';
 
     useEffect(() => {
+        if (!canManageJobs) return;
         const openManagement = () => {
             setSelectedMatchId(null);
             setActiveTab('management');
         };
         window.addEventListener('jobscout:open-job-management', openManagement);
         return () => window.removeEventListener('jobscout:open-job-management', openManagement);
-    }, []);
+    }, [canManageJobs]);
 
     return (
         <div className="min-h-screen bg-canvas text-ink">
@@ -76,18 +89,18 @@ function AppContent() {
                     <button
                         type="button"
                         role="tab"
-                        aria-selected={activeTab === 'jobs'}
-                        className={workspaceTabClass(activeTab === 'jobs')}
+                        aria-selected={!showManagement}
+                        className={workspaceTabClass(!showManagement)}
                         onClick={() => setActiveTab('jobs')}
                     >
                         Jobs
                     </button>
-                    {user?.is_platform_admin && (
+                    {canManageJobs && (
                         <button
                             type="button"
                             role="tab"
-                            aria-selected={activeTab === 'management'}
-                            className={workspaceTabClass(activeTab === 'management')}
+                            aria-selected={showManagement}
+                            className={workspaceTabClass(showManagement)}
                             onClick={() => setActiveTab('management')}
                         >
                             Job Management
@@ -95,7 +108,7 @@ function AppContent() {
                     )}
                 </div>
 
-                {activeTab === 'jobs' ? (
+                {!showManagement ? (
                     <div
                         role="tabpanel"
                         aria-label="Jobs"
@@ -124,6 +137,7 @@ function AppContent() {
                 <Suspense fallback={<LazyContentFallback label="Loading match details…" overlay />}>
                     <MatchDetailsModal
                         matchId={selectedMatchId}
+                        canManageJobs={canManageJobs}
                         onClose={() => setSelectedMatchId(null)}
                     />
                 </Suspense>
@@ -137,20 +151,21 @@ function App() {
         stripAppBasePath(globalThis.location.pathname) === '/verify-email';
 
     return (
-        <QueryClientProvider client={queryClient}>
-            <AppErrorBoundary>
-                <ToastProvider />
-                {isEmailVerificationRoute ? (
+        <AppErrorBoundary>
+            {isEmailVerificationRoute ? (
+                <QueryClientProvider client={queryClient}>
+                    <ToastProvider />
                     <Suspense fallback={<LazyContentFallback label="Loading email verification…" />}>
                         <EmailVerificationPage />
                     </Suspense>
-                ) : (
-                    <AuthGate>
-                        <AppContent />
-                    </AuthGate>
-                )}
-            </AppErrorBoundary>
-        </QueryClientProvider>
+                </QueryClientProvider>
+            ) : (
+                <AuthGate>
+                    <ToastProvider />
+                    <AppWorkspace />
+                </AuthGate>
+            )}
+        </AppErrorBoundary>
     );
 }
 

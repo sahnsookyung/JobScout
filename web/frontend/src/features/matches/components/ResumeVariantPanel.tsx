@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Download, RefreshCw, Wand2 } from 'lucide-react';
-import { useMutation } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 
 import { Button } from '@/components/ui/Button';
 import { toast } from '@/components/ui/Toast';
@@ -51,7 +51,7 @@ export const ResumeVariantPanel: React.FC<ResumeVariantPanelProps> = ({ matchId 
     const [error, setError] = useState<string | null>(null);
     const [downloadingFormat, setDownloadingFormat] = useState<ResumeVariantDownloadFormat | null>(null);
 
-    const createMutation = useMutation({
+    const createMutation = usePrivateMutation({
         mutationFn: (force: boolean) =>
             resumeVariantsApi.createForMatch(matchId, {
                 template_key: 'compact',
@@ -71,7 +71,7 @@ export const ResumeVariantPanel: React.FC<ResumeVariantPanelProps> = ({ matchId 
         },
     });
 
-    const downloadMutation = useMutation({
+    const downloadMutation = usePrivateMutation({
         mutationFn: (format: ResumeVariantDownloadFormat) => {
             if (!variant) {
                 throw new Error('Generate a resume draft before downloading.');

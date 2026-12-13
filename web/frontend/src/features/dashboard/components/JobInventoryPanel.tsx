@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePrivateMutation } from '@/hooks/usePrivateMutation';
 import {
     Activity,
     AlertTriangle,
@@ -780,7 +781,7 @@ export const JobInventoryPanel: React.FC<JobInventoryPanelProps> = ({ stats }) =
         limit: PAGE_SIZE,
         offset,
     }, isOpen);
-    const processJobs = useMutation({
+    const processJobs = usePrivateMutation({
         mutationFn: async () => {
             const response = await pipelineApi.processJobs();
             return response.data;
@@ -854,42 +855,42 @@ export const JobInventoryPanel: React.FC<JobInventoryPanelProps> = ({ stats }) =
         void queryClient.invalidateQueries({ queryKey: ['llm-evaluation-queue'] });
         void queryClient.invalidateQueries({ queryKey: ['llm-provider-status'] });
     };
-    const cancelRun = useMutation({
+    const cancelRun = usePrivateMutation({
         mutationFn: async (runId: string) => {
             const response = await pipelineRunsApi.cancelPipelineRun(runId);
             return response.data;
         },
         onSuccess: invalidatePipelineOps,
     });
-    const requeueRun = useMutation({
+    const requeueRun = usePrivateMutation({
         mutationFn: async (runId: string) => {
             const response = await pipelineRunsApi.requeuePipelineRun(runId);
             return response.data;
         },
         onSuccess: invalidatePipelineOps,
     });
-    const retryRun = useMutation({
+    const retryRun = usePrivateMutation({
         mutationFn: async (runId: string) => {
             const response = await pipelineRunsApi.retryPipelineRun(runId);
             return response.data;
         },
         onSuccess: invalidatePipelineOps,
     });
-    const pauseLlmQueue = useMutation({
+    const pauseLlmQueue = usePrivateMutation({
         mutationFn: async () => {
             const response = await pipelineRunsApi.pauseLlmEvaluationQueue('operator pause', 3600);
             return response.data;
         },
         onSuccess: invalidatePipelineOps,
     });
-    const resumeLlmQueue = useMutation({
+    const resumeLlmQueue = usePrivateMutation({
         mutationFn: async () => {
             const response = await pipelineRunsApi.resumeLlmEvaluationQueue();
             return response.data;
         },
         onSuccess: invalidatePipelineOps,
     });
-    const retryLlmQueue = useMutation({
+    const retryLlmQueue = usePrivateMutation({
         mutationFn: async () => {
             const response = await pipelineRunsApi.retryLlmEvaluationQueue(100);
             return response.data;
@@ -902,28 +903,28 @@ export const JobInventoryPanel: React.FC<JobInventoryPanelProps> = ({ stats }) =
         void queryClient.invalidateQueries({ queryKey: ['processing-blockers'] });
         void queryClient.invalidateQueries({ queryKey: ['pipeline-runs'] });
     };
-    const refreshDescription = useMutation({
+    const refreshDescription = usePrivateMutation({
         mutationFn: async (jobId: string) => {
             const response = await jobsApi.refreshJobDescriptionNow(jobId);
             return response.data;
         },
         onSuccess: invalidateJobInventory,
     });
-    const sweepDescriptionRecovery = useMutation({
+    const sweepDescriptionRecovery = usePrivateMutation({
         mutationFn: async () => {
             const response = await jobsApi.sweepDescriptionRecovery(25);
             return response.data;
         },
         onSuccess: invalidateJobInventory,
     });
-    const runLlmCanary = useMutation({
+    const runLlmCanary = usePrivateMutation({
         mutationFn: async () => {
             const response = await pipelineRunsApi.runLlmProviderCanaries();
             return response.data;
         },
         onSuccess: invalidatePipelineOps,
     });
-    const resetLlmCircuit = useMutation({
+    const resetLlmCircuit = usePrivateMutation({
         mutationFn: async ({ provider, model }: { provider: string; model: string }) => {
             const response = await pipelineRunsApi.resetLlmProviderCircuit(provider, model);
             return response.data;
