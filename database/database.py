@@ -21,7 +21,7 @@ RLS_SIGNATURE_INFO_KEY = "jobscout.context_signature"
 _worker_user_id: ContextVar[str | None] = ContextVar("jobscout_worker_user_id", default=None)
 _worker_tenant_id: ContextVar[str | None] = ContextVar("jobscout_worker_tenant_id", default=None)
 
-# Keep this list in sync with the private tables in the ORM. The hosted layer
+# Keep this list in sync with the tables in rls/owner_policies.sql. The hosted layer
 # manages its own activation migration. Never assume signing implies enforcement.
 RLS_TABLES = (
     "users", "user_auth_identity", "user_files", "user_feature_capability",
@@ -30,7 +30,8 @@ RLS_TABLES = (
     "job_match", "job_match_requirement", "match_selection_run", "match_selection_item",
     "llm_match_evaluation", "resume_variant", "notification_tracker",
     "user_notification_settings", "user_notification_channel", "pipeline_run",
-    "pipeline_run_stage",
+    "pipeline_run_stage", "job_post", "job_post_source", "job_requirement_unit",
+    "job_requirement_unit_embedding", "job_offerings_profile", "job_benefit", "tenant",
 )
 _SET_CONTEXT_SQL = """
     SELECT pg_catalog.set_config('jobscout.user_id', :user_id, true),

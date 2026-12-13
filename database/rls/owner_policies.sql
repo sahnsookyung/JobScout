@@ -92,20 +92,42 @@ CREATE POLICY workspace_jobs ON public.job_post USING (
     (SELECT jobscout_rls.identity()) IS NOT NULL
     AND tenant_id IS NOT DISTINCT FROM (SELECT (jobscout_rls.identity())[2])
 );
+CREATE POLICY visible_sources ON public.job_post_source FOR SELECT USING (
+    EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id
+            AND j.tenant_id IS NOT DISTINCT FROM job_post_source.tenant_id)
+);
 CREATE POLICY workspace_sources ON public.job_post_source USING (
     (SELECT jobscout_rls.identity()) IS NOT NULL
     AND tenant_id IS NOT DISTINCT FROM (SELECT (jobscout_rls.identity())[2])
     AND EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id
                 AND j.tenant_id IS NOT DISTINCT FROM job_post_source.tenant_id)
 );
-CREATE POLICY visible_requirements ON public.job_requirement_unit
+-- A visible parent can be shared. Only write children in its exact scope.
+CREATE POLICY visible_requirements ON public.job_requirement_unit FOR SELECT
     USING (EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id));
-CREATE POLICY visible_vectors ON public.job_requirement_unit_embedding
+CREATE POLICY workspace_requirements ON public.job_requirement_unit USING (
+    EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id
+            AND j.tenant_id IS NOT DISTINCT FROM (SELECT (jobscout_rls.identity())[2]))
+);
+CREATE POLICY visible_vectors ON public.job_requirement_unit_embedding FOR SELECT
     USING (EXISTS (SELECT FROM public.job_requirement_unit r WHERE r.id = job_requirement_unit_id));
-CREATE POLICY visible_profiles ON public.job_offerings_profile
+CREATE POLICY workspace_vectors ON public.job_requirement_unit_embedding USING (
+    EXISTS (SELECT FROM public.job_requirement_unit r JOIN public.job_post j ON j.id = r.job_post_id
+            WHERE r.id = job_requirement_unit_id
+            AND j.tenant_id IS NOT DISTINCT FROM (SELECT (jobscout_rls.identity())[2]))
+);
+CREATE POLICY visible_profiles ON public.job_offerings_profile FOR SELECT
     USING (EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id));
-CREATE POLICY visible_benefits ON public.job_benefit
+CREATE POLICY workspace_profiles ON public.job_offerings_profile USING (
+    EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id
+            AND j.tenant_id IS NOT DISTINCT FROM (SELECT (jobscout_rls.identity())[2]))
+);
+CREATE POLICY visible_benefits ON public.job_benefit FOR SELECT
     USING (EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id));
+CREATE POLICY workspace_benefits ON public.job_benefit USING (
+    EXISTS (SELECT FROM public.job_post j WHERE j.id = job_post_id
+            AND j.tenant_id IS NOT DISTINCT FROM (SELECT (jobscout_rls.identity())[2]))
+);
 
 -- PostgreSQL applies each ALL policy's USING expression to writes as well.
 CREATE POLICY own_matches ON public.job_match USING (
