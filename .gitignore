@@ -7,6 +7,15 @@
 **/.DS_Store
 *.pyc
 .env
+.env.*
+!.env.example
+!web/frontend/.env.development
+!web/frontend/.env.production
+*.pem
+*.key
+*.p12
+*.pfx
+/resume.docx
 dist
 pipeline.lock
 **/node_modules/

@@ -47,13 +47,13 @@ if command -v python3 &> /dev/null; then
     PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}')
     MAJOR=$(echo $PYTHON_VERSION | cut -d. -f1)
     MINOR=$(echo $PYTHON_VERSION | cut -d. -f2)
-    if [[ "$MAJOR" -ge 3 ]] && [[ "$MINOR" -ge 11 ]]; then
-        log_ok "Python $PYTHON_VERSION (requires 3.11+)"
+    if (( MAJOR > 3 || (MAJOR == 3 && MINOR >= 13) )); then
+        log_ok "Python $PYTHON_VERSION (requires 3.13+)"
     else
-        log_error "Python $PYTHON_VERSION found, but 3.11+ required"
+        log_error "Python $PYTHON_VERSION found, but 3.13+ required"
     fi
 else
-    log_error "Python 3 not found. Install Python 3.11+"
+    log_error "Python 3 not found. Install Python 3.13+"
 fi
 
 # Check uv
@@ -82,10 +82,11 @@ log_check "Checking Node.js..."
 if command -v node &> /dev/null; then
     NODE_VERSION=$(node --version 2>&1 | sed 's/v//')
     MAJOR=$(echo $NODE_VERSION | cut -d. -f1)
-    if [[ "$MAJOR" -ge 18 ]]; then
-        log_ok "Node.js $NODE_VERSION (requires 18+)"
+    MINOR=$(echo "$NODE_VERSION" | cut -d. -f2)
+    if (( (MAJOR == 20 && MINOR >= 19) || (MAJOR == 22 && MINOR >= 13) || MAJOR >= 24 )); then
+        log_ok "Node.js $NODE_VERSION meets the frontend requirements"
     else
-        log_warn "Node.js $NODE_VERSION found, but 18+ recommended"
+        log_error "Node.js $NODE_VERSION found. Use 20.19+, 22.13+ or 24+ for the frontend."
     fi
 else
     log_error "Node.js not found. Install from https://nodejs.org"
@@ -107,12 +108,10 @@ fi
 log_check "Checking config.yaml..."
 if [[ -f "config.yaml" ]]; then
     # Try to parse with PyYAML (use uv run python since system python may not have PyYAML)
-    YAML_ERROR=$(uv run python -c "import yaml; yaml.safe_load(open('config.yaml'))" 2>&1)
-    if [[ $? -eq 0 ]]; then
+    if uv run python -c "import yaml; yaml.safe_load(open('config.yaml'))" >/dev/null 2>&1; then
         log_ok "config.yaml exists and is valid YAML"
     else
-        log_error "config.yaml is invalid YAML:"
-        echo "       $YAML_ERROR" | head -3
+        log_error "Unable to parse config.yaml. Check YAML syntax and the uv environment."
     fi
 else
     log_error "config.yaml not found"
@@ -124,8 +123,8 @@ if [[ -f ".env" ]]; then
     log_ok ".env file exists"
     
     # Check for Discord webhook if notifications are enabled
-    if grep -q "DISCORD_WEBHOOK_URL=" .env; then
-        if grep -q "DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/" .env; then
+    if grep -Eq "^[[:space:]]*DISCORD_WEBHOOK_URL=" .env; then
+        if grep -Eq "^[[:space:]]*DISCORD_WEBHOOK_URL=[\"']?https://discord\.com/api/webhooks/[0-9]+/[^[:space:]]+" .env; then
             log_ok "Discord webhook configured"
         else
             log_warn "Discord webhook URL may be invalid or missing"

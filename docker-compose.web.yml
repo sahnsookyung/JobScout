@@ -12,7 +12,7 @@ services:
       context: .
       dockerfile: web/backend/Dockerfile
     ports:
-      - "${WEB_BACKEND_PORT:-8080}:8080"
+      - "127.0.0.1:${WEB_BACKEND_PORT:-8080}:8080"
     depends_on:
       db-migrate:
         condition: service_completed_successfully
@@ -21,6 +21,7 @@ services:
       redis:
         condition: service_healthy
     environment:
+      - HF_TOKEN=
       - DATABASE_URL=postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-jobscout}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-jobscoutredis}@redis:6379/0
       - SMTP_SERVER=mailpit
@@ -56,7 +57,7 @@ services:
       context: .
       dockerfile: web/frontend/Dockerfile
     ports:
-      - "${WEB_FRONTEND_PORT:-5173}:8080"
+      - "127.0.0.1:${WEB_FRONTEND_PORT:-5173}:8080"
     depends_on:
       - web-backend
     restart: unless-stopped

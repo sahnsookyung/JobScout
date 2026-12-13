@@ -3,8 +3,7 @@
 #
 # This file contains all pipeline microservices (extraction, embeddings, scorer-matcher, orchestrator).
 # It depends on docker-compose.yml which includes docker-compose.base.yml for infrastructure.
-# Microservices have no profile restriction, but --profile web is still required to activate
-# db-migrate (which all microservices depend on via condition: service_completed_successfully).
+# Pipeline services have no profile restriction. Mailpit uses the web profile.
 
 x-service-common: &service-common
   depends_on:
@@ -15,6 +14,8 @@ x-service-common: &service-common
     redis:
       condition: service_healthy
   environment:
+    - HF_TOKEN=
+    - FIT_CROSS_ENCODER_LOCAL_MODEL=${FIT_CROSS_ENCODER_LOCAL_MODEL:-${SCORER_MODEL:-}}
     - DATABASE_URL=postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-jobscout}
     - REDIS_URL=redis://:${REDIS_PASSWORD:-jobscoutredis}@redis:6379/0
     - SMTP_SERVER=mailpit
@@ -46,7 +47,7 @@ services:
       context: .
       dockerfile: services/extraction/Dockerfile
     ports:
-      - "${EXTRACTION_PORT:-8081}:8081"
+      - "127.0.0.1:${EXTRACTION_PORT:-8081}:8081"
     healthcheck:
       test:
         [
@@ -69,7 +70,7 @@ services:
       context: .
       dockerfile: services/embeddings/Dockerfile
     ports:
-      - "${EMBEDDINGS_PORT:-8082}:8082"
+      - "127.0.0.1:${EMBEDDINGS_PORT:-8082}:8082"
     healthcheck:
       test:
         [
@@ -93,12 +94,11 @@ services:
     build:
       context: .
       dockerfile: services/scorer_matcher/Dockerfile
-    env_file:
-      - .env
     environment:
+      - HF_TOKEN=${HF_TOKEN:-}
       - HF_HOME=/home/appuser/.cache/huggingface
       - SENTENCE_TRANSFORMERS_HOME=/home/appuser/.cache/huggingface
-      - SCORER_MODEL=${SCORER_MODEL:-BAAI/bge-reranker-v2-m3}
+      - SCORER_MODEL=${FIT_CROSS_ENCODER_LOCAL_MODEL:-${SCORER_MODEL:-BAAI/bge-reranker-v2-m3}}
       - PYTHONUNBUFFERED=1
     volumes:
       - scorer_models:/home/appuser/.cache/huggingface
@@ -134,7 +134,7 @@ services:
     volumes:
       - scorer_models:/home/appuser/.cache/huggingface
     ports:
-      - "${SCORER_MATCHER_PORT:-8083}:8083"
+      - "127.0.0.1:${SCORER_MATCHER_PORT:-8083}:8083"
     healthcheck:
       test:
         [
@@ -155,7 +155,7 @@ services:
       context: .
       dockerfile: services/notification_worker/Dockerfile
     ports:
-      - "9464:9464"  # Prometheus scrape endpoint (prometheus_client.start_http_server)
+      - "127.0.0.1:${NOTIFICATION_WORKER_METRICS_PORT:-9464}:9464"
 
   llm-evaluation-worker:
     <<: *service-common
@@ -164,6 +164,7 @@ services:
       context: .
       dockerfile: services/llm_evaluation_worker/Dockerfile
     environment:
+      - HF_TOKEN=
       - DATABASE_URL=postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-jobscout}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-jobscoutredis}@redis:6379/0
       - PYTHONUNBUFFERED=1
@@ -172,7 +173,7 @@ services:
       - LLM_EVALUATION_RETRY_INTERVALS_SECONDS=${LLM_EVALUATION_RETRY_INTERVALS_SECONDS:-60,300,900}
       - PREFERENCES_LLM_JUDGE_BASE_URL=${PREFERENCES_LLM_JUDGE_BASE_URL:-http://host.docker.internal:11434/v1}
     ports:
-      - "${LLM_EVALUATION_WORKER_METRICS_PORT:-9474}:9474"
+      - "127.0.0.1:${LLM_EVALUATION_WORKER_METRICS_PORT:-9474}:9474"
     healthcheck:
       test:
         [
@@ -201,8 +202,9 @@ services:
       context: .
       dockerfile: services/orchestrator/Dockerfile
     ports:
-      - "${ORCHESTRATOR_PORT:-8084}:8084"
+      - "127.0.0.1:${ORCHESTRATOR_PORT:-8084}:8084"
     environment:
+      - HF_TOKEN=
       - DATABASE_URL=postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-jobscout}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-jobscoutredis}@redis:6379/0
       - PYTHONUNBUFFERED=1

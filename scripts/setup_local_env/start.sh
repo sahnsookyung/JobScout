@@ -12,7 +12,7 @@
 #
 # Options:
 #   -i, --infra         Start infrastructure (PostgreSQL, Redis) via Docker
-#   -d, --database      Start PostgreSQL only (within Docker)
+#   -p, --database      Start PostgreSQL only (within Docker)
 #   -r, --redis         Start Redis only (within Docker)
 #   -a, --web-app       Start FastAPI web application server (port 8080)
 #   -u, --web-ui        Start Vite frontend UI dev server (port 5173)
@@ -359,7 +359,7 @@ start_docker() {
     fi
 
     # Add web compose file if web app requested
-    if [[ "$WEB_APP" == true ]]; then
+    if [[ "$WEB_APP" == true || ( "$MICROSERVICES" == true && "$DEV" == true ) ]]; then
         if [[ -f "${PROJECT_ROOT}/docker-compose.web.yml" ]]; then
             compose_files+=(-f "${PROJECT_ROOT}/docker-compose.web.yml")
         else
@@ -368,7 +368,7 @@ start_docker() {
     fi
 
     # Add dev overlay if requested
-    if [[ "$DEV" == true ]] && [[ -f "${PROJECT_ROOT}/docker-compose.dev.yml" ]]; then
+    if [[ "$DEV" == true && "$MICROSERVICES" == true && -f "${PROJECT_ROOT}/docker-compose.dev.yml" ]]; then
         compose_files+=(-f "${PROJECT_ROOT}/docker-compose.dev.yml")
         log_info "Dev overlay enabled (volume mounts + hot reload)"
     fi
@@ -480,10 +480,14 @@ start_web_app() {
     if [[ "${WEB_DEV:-false}" == "true" ]]; then
         log_info "Starting web backend locally with hot reload (dev mode)..."
         uv run python -m uvicorn web.backend.app:app --host 127.0.0.1 --reload --port ${BACKEND_PORT} > "${LOGS_DIR}/web-app.log" 2>&1 &
+        WEB_APP_PID=$!
+        log_info "Web application started with PID: ${WEB_APP_PID}"
     else
         log_info "Starting web backend via Docker..."
         local web_compose_files=(-f "${PROJECT_ROOT}/docker-compose.yml" -f "${PROJECT_ROOT}/docker-compose.web.yml")
         if [[ "$DEV" == true ]] && [[ -f "${PROJECT_ROOT}/docker-compose.dev.yml" ]]; then
+            # The dev overlay also patches the workers, even for a web-only start.
+            web_compose_files+=(-f "${PROJECT_ROOT}/docker-compose.microservices.yml")
             web_compose_files+=(-f "${PROJECT_ROOT}/docker-compose.dev.yml")
         fi
         local build_flag=""
@@ -491,8 +495,6 @@ start_web_app() {
         docker compose "${web_compose_files[@]}" --profile web up -d ${build_flag} web-backend
     fi
 
-    WEB_APP_PID=$!
-    log_info "Web application started with PID: ${WEB_APP_PID}"
     log_info "  - Dashboard: http://localhost:${BACKEND_PORT}"
     log_info "  - API Docs: http://localhost:${BACKEND_PORT}/docs"
 
@@ -500,7 +502,7 @@ start_web_app() {
     log_info "Waiting for web application to be ready..."
     local i
     for i in {1..30}; do
-        if curl -s "http://localhost:${BACKEND_PORT}/health" >/dev/null 2>&1; then
+        if curl --fail --silent --max-time 2 "http://localhost:${BACKEND_PORT}/health" >/dev/null 2>&1; then
             log_success "Web application is ready!"
             # Start background log capture for Docker web-backend
             if [[ "${WEB_DEV:-false}" != "true" ]]; then
@@ -665,7 +667,9 @@ main() {
         echo ""
     fi
 
-    if [[ "$DATABASE" == true ]] || [[ "$INFRA" == true ]] || [[ "$WEB_APP" == true ]] || [[ "$MICROSERVICES" == true ]]; then
+    # Compose runs db-migrate against its own PostgreSQL service. Avoid an
+    # extra host bootstrap against an unrelated DATABASE_URL in the shell.
+    if [[ "$DATABASE" == true || ( "$WEB_APP" == true && "${WEB_DEV:-false}" == true && "$INFRA" == false ) ]]; then
         run_migrations
         echo ""
     fi

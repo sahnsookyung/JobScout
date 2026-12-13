@@ -17,6 +17,15 @@ RUN apt-get update && \
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-build --no-dev --no-install-project --group web
 
+# Bootstrap needs huggingface_hub, and the matcher loads the cached weights
+# locally. Keep the locked model library versions and select PyTorch's CPU
+# wheels for this CPU-only service instead of the Linux CUDA dependencies.
+RUN uv export --frozen --no-dev --group web --group fit-models --no-emit-project \
+        --no-hashes --output-file /tmp/constraints.txt >/dev/null && \
+    uv pip install --python .venv/bin/python --group fit-models \
+        --constraints /tmp/constraints.txt --torch-backend cpu && \
+    .venv/bin/python -c "from huggingface_hub import snapshot_download; from sentence_transformers import CrossEncoder"
+
 # Copy application source
 COPY core/ ./core/
 COPY database/ ./database/
@@ -26,8 +35,6 @@ COPY notification/ ./notification/
 COPY web/backend/models/ ./web/backend/models/
 COPY services/scorer_matcher/ ./services/scorer_matcher/
 COPY config.yaml ./
-
-RUN uv sync --frozen --no-build --no-dev --no-install-project --group web
 
 # ---------------------------------------------------------
 # Runtime Stage

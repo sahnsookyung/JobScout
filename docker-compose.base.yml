@@ -7,13 +7,13 @@
 #   docker-compose -f docker-compose.base.yml -f docker-compose.microservices.yml up -d  # Infra + microservices
 
 x-postgres-healthcheck: &postgres-healthcheck
-  test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-user} -d ${POSTGRES_DB:-jobscout}"]
+  test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
   interval: 5s
   timeout: 3s
   retries: 5
 
 x-redis-healthcheck: &redis-healthcheck
-  test: ["CMD", "sh", "-c", "REDISCLI_AUTH=${REDIS_PASSWORD:-jobscoutredis} redis-cli ping"]
+  test: ["CMD-SHELL", 'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -qx PONG']
   interval: 5s
   timeout: 3s
   retries: 5
@@ -27,7 +27,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
       POSTGRES_DB: ${POSTGRES_DB:-jobscout}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -36,11 +36,11 @@ services:
   redis:
     image: redis:7-alpine
     container_name: ${REDIS_CONTAINER_NAME:-jobscout-redis}
-    command: redis-server --requirepass ${REDIS_PASSWORD:-jobscoutredis}
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-jobscoutredis}"]
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-jobscoutredis}
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -51,8 +51,8 @@ services:
     image: axllent/mailpit:latest
     container_name: ${MAILPIT_CONTAINER_NAME:-jobscout-mailpit}
     ports:
-      - "${MAILPIT_SMTP_PORT:-1025}:1025"
-      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
 
   jobspy:
     image: sahnsookyung/jobspy:1.0.1
@@ -64,7 +64,7 @@ services:
       JOBSPY_MAX_CONCURRENT_JOBS: ${JOBSPY_MAX_CONCURRENT_JOBS:-1}
       JOBSPY_TASK_TTL_SECONDS: ${JOBSPY_TASK_TTL_SECONDS:-3600}
     ports:
-      - "${JOBSPY_PORT:-8000}:8000"
+      - "127.0.0.1:${JOBSPY_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
       interval: 30s
@@ -84,15 +84,16 @@ services:
     environment:
       - DATABASE_URL=postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-jobscout}
       - PYTHONUNBUFFERED=1
-    env_file:
-      - .env
+      - DEV_BYPASS_USER_ID
+      - DEV_BYPASS_EMAIL
+      - DEV_BYPASS_NAME
     volumes:
       - resume_uploads:/data/resume_uploads
     command:
       [
         "sh",
         "-c",
-        "mkdir -p /data/resume_uploads && chmod 1777 /data/resume_uploads && python -m database.bootstrap",
+        "mkdir -p /data/resume_uploads && chgrp appuser /data/resume_uploads && chmod 3770 /data/resume_uploads && python -m database.bootstrap",
       ]
     restart: "no"
 
