@@ -227,6 +227,7 @@ class JobRepository:
         tenant_id: Optional[Any] = None,
         require_remote: Optional[bool] = None,
         exclude_reusable_resume_fingerprint: Optional[str] = None,
+        owner_id: Optional[Any] = None,
     ) -> List[Tuple[JobPost, float]]:
         return self.job_post.get_top_jobs_by_summary_embedding(
             resume_embedding,
@@ -234,6 +235,7 @@ class JobRepository:
             tenant_id,
             require_remote,
             exclude_reusable_resume_fingerprint,
+            owner_id=owner_id,
         )
 
     def get_top_jobs_by_lexical_query(
@@ -245,6 +247,7 @@ class JobRepository:
         tenant_id: Optional[Any] = None,
         require_remote: Optional[bool] = None,
         exclude_reusable_resume_fingerprint: Optional[str] = None,
+        owner_id: Optional[Any] = None,
     ) -> List[Tuple[JobPost, float, float]]:
         return self.job_post.get_top_jobs_by_lexical_query(
             lexical_query,
@@ -253,6 +256,7 @@ class JobRepository:
             tenant_id=tenant_id,
             require_remote=require_remote,
             exclude_reusable_resume_fingerprint=exclude_reusable_resume_fingerprint,
+            owner_id=owner_id,
         )
 
     def quarantine_null_description_jobs(self, older_than_days: int = 7) -> int:
@@ -524,10 +528,12 @@ class JobRepository:
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Optional[Any] = None,
     ) -> List[JobMatch]:
         return self.match.get_reusable_matches_for_resume(
             resume_fingerprint,
+            owner_id=owner_id,
             tenant_id=tenant_id,
         )
 
@@ -535,10 +541,12 @@ class JobRepository:
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Optional[Any] = None,
     ) -> int:
         return self.match.count_reusable_matches_for_resume(
             resume_fingerprint,
+            owner_id=owner_id,
             tenant_id=tenant_id,
         )
 
@@ -546,11 +554,13 @@ class JobRepository:
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Optional[Any] = None,
         candidate_preferences: Optional[dict[str, Any]] = None,
     ) -> int:
         return self.match.count_pending_matching_jobs(
             resume_fingerprint,
+            owner_id=owner_id,
             tenant_id=tenant_id,
             candidate_preferences=candidate_preferences,
         )

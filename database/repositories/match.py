@@ -1,7 +1,7 @@
 import logging
 from typing import List, Optional, Any
 from sqlalchemy import String, and_, cast, func, or_, select
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import contains_eager, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 
 from core.embedding_contract import current_embedding_space
@@ -15,7 +15,6 @@ from database.repositories.base import BaseRepository
 from database.repositories.embedding_contract import job_embeddings_ready_clause
 
 logger = logging.getLogger(__name__)
-_TENANT_ID_UNSET = object()
 
 def match_visibility_clause(tenant_id: Any) -> ColumnElement[bool]:
     """Scope a joined match and job. Callers must also filter the match owner."""
@@ -38,8 +37,12 @@ def _tenant_match_scope(tenant_id: Any, *, include_global_matches: bool = True) 
 
 
 class MatchRepository(BaseRepository):
-    def resume_has_persisted_matches(self, resume_fingerprint: str) -> bool:
+    def resume_has_persisted_matches(
+        self, resume_fingerprint: str, *, owner_id: Any = SYSTEM_OWNER_ID, tenant_id: Any = None,
+    ) -> bool:
         stmt = select(JobMatch.id).where(
+            JobMatch.owner_id == owner_id,
+            JobMatch.tenant_id == tenant_id,
             JobMatch.resume_fingerprint == resume_fingerprint
         ).limit(1)
         return self.db.execute(stmt).scalar_one_or_none() is not None
@@ -59,28 +62,30 @@ class MatchRepository(BaseRepository):
         load_job_post: bool = False,
         owner_id: Any = SYSTEM_OWNER_ID,
         *,
-        tenant_id: Any = _TENANT_ID_UNSET,
+        tenant_id: Any = None,
     ) -> Optional[JobMatch]:
         stmt = select(JobMatch).where(
             JobMatch.owner_id == owner_id,
             JobMatch.job_post_id == job_post_id,
             JobMatch.resume_fingerprint == resume_fingerprint
         )
-        if tenant_id is not _TENANT_ID_UNSET:
-            stmt = stmt.join(JobPost, JobPost.id == JobMatch.job_post_id).where(
-                _tenant_match_scope(tenant_id)
-            )
+        stmt = stmt.join(JobMatch.job_post).where(match_visibility_clause(tenant_id))
         if load_job_post:
-            stmt = stmt.options(joinedload(JobMatch.job_post))
+            stmt = stmt.options(contains_eager(JobMatch.job_post))
         return self.db.execute(stmt).scalar_one_or_none()
 
     def get_matches_for_resume(
         self,
         resume_fingerprint: str,
         min_score: Optional[float] = None,
-        status: str = 'active'
+        status: str = 'active',
+        *,
+        owner_id: Any = SYSTEM_OWNER_ID,
+        tenant_id: Any = None,
     ) -> List[JobMatch]:
-        stmt = select(JobMatch).where(
+        stmt = select(JobMatch).join(JobMatch.job_post).where(
+            JobMatch.owner_id == owner_id,
+            match_visibility_clause(tenant_id),
             JobMatch.resume_fingerprint == resume_fingerprint,
             JobMatch.status == status
         )
@@ -96,23 +101,31 @@ class MatchRepository(BaseRepository):
         resume_fingerprint: str,
         *,
         load_job_post: bool = False,
+        owner_id: Any = SYSTEM_OWNER_ID,
+        tenant_id: Any = None,
     ) -> List[JobMatch]:
-        stmt = select(JobMatch).where(
+        stmt = select(JobMatch).join(JobMatch.job_post).where(
+            JobMatch.owner_id == owner_id,
+            match_visibility_clause(tenant_id),
             JobMatch.resume_fingerprint == resume_fingerprint,
             JobMatch.status == 'active',
             JobMatch.is_hidden.is_(False),
         )
         if load_job_post:
-            stmt = stmt.options(joinedload(JobMatch.job_post))
+            stmt = stmt.options(contains_eager(JobMatch.job_post))
         return self.db.execute(stmt).scalars().all()
 
     def _reusable_match_filters(
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Any | None = None,
     ):
         filters = [
+            JobMatch.owner_id == (owner_id or SYSTEM_OWNER_ID),
+            JobMatch.tenant_id == tenant_id,
+            JobPost.tenant_id == tenant_id,
             JobMatch.resume_fingerprint == resume_fingerprint,
             JobMatch.job_content_hash == JobPost.content_hash,
             JobMatch.embedding_space == current_embedding_space(),
@@ -122,25 +135,26 @@ class MatchRepository(BaseRepository):
             JobPost.is_embedded.is_(True),
             JobPost.summary_embedding.isnot(None),
         ]
-        if tenant_id is not None:
-            filters.append(JobPost.tenant_id == tenant_id)
         return filters
 
     def get_reusable_matches_for_resume(
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Any | None = None,
     ) -> List[JobMatch]:
         """Return content-fresh persisted matches that do not need rescoring."""
         stmt = (
             select(JobMatch)
             .join(JobPost, JobPost.id == JobMatch.job_post_id)
-            .where(*self._reusable_match_filters(resume_fingerprint, tenant_id=tenant_id))
+            .where(*self._reusable_match_filters(
+                resume_fingerprint, owner_id=owner_id, tenant_id=tenant_id,
+            ))
             .options(
                 # Cached scores need no vectors. Load the collection separately
                 # so each requirement does not duplicate the full job payload.
-                joinedload(JobMatch.job_post).defer(
+                contains_eager(JobMatch.job_post).defer(
                     JobPost.summary_embedding, raiseload=True
                 ),
                 selectinload(JobMatch.requirement_matches).raiseload(
@@ -154,12 +168,15 @@ class MatchRepository(BaseRepository):
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Any | None = None,
     ) -> int:
         stmt = (
             select(func.count(JobMatch.id))
             .join(JobPost, JobPost.id == JobMatch.job_post_id)
-            .where(*self._reusable_match_filters(resume_fingerprint, tenant_id=tenant_id))
+            .where(*self._reusable_match_filters(
+                resume_fingerprint, owner_id=owner_id, tenant_id=tenant_id,
+            ))
         )
         return int(self.db.execute(stmt).scalar() or 0)
 
@@ -167,6 +184,7 @@ class MatchRepository(BaseRepository):
         self,
         resume_fingerprint: str,
         *,
+        owner_id: Optional[Any] = None,
         tenant_id: Any | None = None,
         candidate_preferences: Optional[dict[str, Any]] = None,
     ) -> int:
@@ -174,6 +192,8 @@ class MatchRepository(BaseRepository):
             select(JobMatch.id)
             .where(
                 JobMatch.job_post_id == JobPost.id,
+                JobMatch.owner_id == (owner_id or SYSTEM_OWNER_ID),
+                JobMatch.tenant_id == tenant_id,
                 JobMatch.resume_fingerprint == resume_fingerprint,
                 JobMatch.job_content_hash == JobPost.content_hash,
                 JobMatch.embedding_space == current_embedding_space(),
@@ -188,8 +208,7 @@ class MatchRepository(BaseRepository):
             ~reusable_exists,
             job_embeddings_ready_clause(),
         )
-        if tenant_id is not None:
-            stmt = stmt.where(JobPost.tenant_id == tenant_id)
+        stmt = stmt.where(JobPost.tenant_id == tenant_id)
         stmt = self._apply_candidate_preference_filters(stmt, candidate_preferences)
         return int(self.db.execute(stmt).scalar() or 0)
 
@@ -305,15 +324,16 @@ class MatchRepository(BaseRepository):
         self,
         match_ids: List[Any],
         *,
-        tenant_id: Any = _TENANT_ID_UNSET,
+        tenant_id: Any = None,
+        owner_id: Any = SYSTEM_OWNER_ID,
     ) -> int:
         if not match_ids:
             return 0
-        stmt = select(JobMatch).where(JobMatch.id.in_(match_ids))
-        if tenant_id is not _TENANT_ID_UNSET:
-            stmt = stmt.join(JobPost, JobPost.id == JobMatch.job_post_id).where(
-                _tenant_match_scope(tenant_id)
-            )
+        stmt = select(JobMatch).join(JobMatch.job_post).where(
+            JobMatch.id.in_(match_ids),
+            JobMatch.owner_id == owner_id,
+            match_visibility_clause(tenant_id),
+        )
         matches = self.db.execute(stmt).scalars().all()
         for match in matches:
             match.status = 'active'
@@ -340,9 +360,14 @@ class MatchRepository(BaseRepository):
     def invalidate_matches_for_resume(
         self,
         resume_fingerprint: str,
-        reason: str = "Resume changed"
+        reason: str = "Resume changed",
+        *,
+        owner_id: Any = SYSTEM_OWNER_ID,
+        tenant_id: Any = None,
     ) -> int:
-        stmt = select(JobMatch).where(
+        stmt = select(JobMatch).join(JobMatch.job_post).where(
+            JobMatch.owner_id == owner_id,
+            _tenant_match_scope(tenant_id, include_global_matches=False),
             JobMatch.resume_fingerprint == resume_fingerprint,
             JobMatch.status == 'active'
         )
@@ -360,16 +385,15 @@ class MatchRepository(BaseRepository):
         active_job_ids: List[Any] | set[Any] | frozenset[Any],
         reason: str = "Resume changed",
         *,
-        tenant_id: Any = _TENANT_ID_UNSET,
+        tenant_id: Any = None,
+        owner_id: Any = SYSTEM_OWNER_ID,
     ) -> int:
-        stmt = select(JobMatch).where(
+        stmt = select(JobMatch).join(JobMatch.job_post).where(
+            JobMatch.owner_id == owner_id,
             JobMatch.resume_fingerprint == resume_fingerprint,
             JobMatch.status == 'active',
+            _tenant_match_scope(tenant_id, include_global_matches=False),
         )
-        if tenant_id is not _TENANT_ID_UNSET:
-            stmt = stmt.join(JobPost, JobPost.id == JobMatch.job_post_id).where(
-                _tenant_match_scope(tenant_id, include_global_matches=False)
-            )
         matches = self.db.execute(stmt).scalars().all()
         keep_ids = {str(job_id) for job_id in active_job_ids}
         matches_to_invalidate = [
@@ -433,9 +457,13 @@ class MatchRepository(BaseRepository):
             logger.info(f"Updated match {match_id} hidden status to {is_hidden}")
         return match
 
-    def get_hidden_count(self, resume_fingerprint: str) -> int:
+    def get_hidden_count(
+        self, resume_fingerprint: str, *, owner_id: Any = SYSTEM_OWNER_ID, tenant_id: Any = None,
+    ) -> int:
         """Get count of hidden matches for a resume."""
-        stmt = select(func.count()).select_from(JobMatch).where(
+        stmt = select(func.count()).select_from(JobMatch).join(JobMatch.job_post).where(
+            JobMatch.owner_id == owner_id,
+            match_visibility_clause(tenant_id),
             JobMatch.resume_fingerprint == resume_fingerprint,
             JobMatch.is_hidden.is_(True)
         )

@@ -126,6 +126,7 @@ def _enqueue_matching_repairs(task_id: str, correlation: Dict[str, str]) -> int:
                 )
                 pending = repo.count_pending_matching_jobs(
                     fingerprint,
+                    owner_id=owner_id,
                     tenant_id=tenant_id,
                     candidate_preferences=preferences,
                 )

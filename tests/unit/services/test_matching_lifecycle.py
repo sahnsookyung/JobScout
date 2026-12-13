@@ -142,7 +142,7 @@ def test_preparation_stats_use_retrieval_tenant_for_every_count():
     from unittest.mock import MagicMock
     from services.scorer_matcher.main import _job_preparation_stats
     repo = MagicMock()
-    repo.db.scalar.return_value = 0
+    repo.db.execute.return_value.one.return_value = (17, 12, 2, 3)
     repo.count_reusable_matches_for_resume.return_value = 12
     repo.count_pending_matching_jobs.return_value = 0
     with patch("services.scorer_matcher.main.job_uow") as scope, \
@@ -150,10 +150,15 @@ def test_preparation_stats_use_retrieval_tenant_for_every_count():
         scope.return_value.__enter__.return_value = repo
         stats = _job_preparation_stats("resume", owner_id="owner", tenant_id="selected-tenant")
     assert stats["jobs_pending_matching"] == 0 and stats["matching_backlog_complete"]
-    repo.count_reusable_matches_for_resume.assert_called_once_with("resume", tenant_id="selected-tenant")
-    repo.count_pending_matching_jobs.assert_called_once_with("resume", tenant_id="selected-tenant", candidate_preferences={})
-    assert len(repo.db.scalar.call_args_list) == 4
-    for call in repo.db.scalar.call_args_list:
-        statement = call.args[0]
-        assert "job_post.tenant_id =" in str(statement)
-        assert "selected-tenant" in statement.compile().params.values()
+    assert stats["jobs_seen"] == 17 and stats["jobs_ready_to_score"] == 12
+    assert stats["jobs_pending_extraction"] == 2 and stats["jobs_pending_embedding"] == 3
+    repo.count_reusable_matches_for_resume.assert_called_once_with(
+        "resume", owner_id="owner", tenant_id="selected-tenant",
+    )
+    repo.count_pending_matching_jobs.assert_called_once_with(
+        "resume", owner_id="owner", tenant_id="selected-tenant", candidate_preferences={},
+    )
+    repo.db.execute.assert_called_once()
+    statement = repo.db.execute.call_args.args[0]
+    assert "job_post.tenant_id =" in str(statement)
+    assert "selected-tenant" in statement.compile().params.values()

@@ -416,6 +416,7 @@ class TestJobPostDelegation:
             tenant_id="tenant-x",
             require_remote=True,
             exclude_reusable_resume_fingerprint=None,
+            owner_id=None,
         )
         assert result == [("job", 0.5, 0.8)]
 

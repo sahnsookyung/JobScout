@@ -33,6 +33,7 @@ from core.scorer.persistence import save_match_to_db
 from core.scorer.semantic_fit import get_shared_local_cross_encoder_provider
 from core.llm.interfaces import LLMProvider
 from core.llm.schema_models import ResumeSchema
+from database.database import current_database_tenant_id, current_database_user_id
 from database.models import RESUME_FINGERPRINT_VERSION, SYSTEM_OWNER_ID
 from etl.resume import ResumeProfiler
 from etl.resume.embedding_store import JobRepositoryAdapter
@@ -390,7 +391,8 @@ def run_matching_pipeline(
             major pipeline stage (e.g. "loading_resume", "scoring", "notifying").
         resume_fingerprint: If provided, load the resume from the database using
             this fingerprint instead of the latest ready resume.
-        owner_id: Optional authenticated owner identity for notification tracking.
+        owner_id: Authenticated owner of the requested resume and resulting matches.
+        tenant_id: Workspace for scoring, persistence, and notifications.
         task_id: Optional matching task id for notification correlation.
 
     Returns:
@@ -415,6 +417,16 @@ def run_matching_pipeline(
         )
 
     try:
+        context_owner = current_database_user_id()
+        if context_owner is not None:
+            if owner_id is not None and str(owner_id) != context_owner:
+                raise ValueError("Matching owner does not match the database context")
+            owner_id = context_owner
+        context_tenant = current_database_tenant_id()
+        if context_tenant is not None or context_owner is not None:
+            if tenant_id is not None and str(tenant_id) != context_tenant:
+                raise ValueError("Matching tenant does not match the database context")
+            tenant_id = context_tenant
         resume_data, resume_fingerprint, should_re_extract, error_result = _load_pipeline_resume(
             resume_fingerprint,
         )
@@ -467,7 +479,7 @@ def run_matching_pipeline(
         # Step 5: Send notifications
         notified_count = (
             0
-            if save_batch_result.replayed
+            if save_batch_result.replayed or not match_dtos
             else _send_run_notifications(
                 ctx,
                 failed_count=save_batch_result.failed_count,
@@ -476,6 +488,7 @@ def run_matching_pipeline(
                 status_callback=status_callback,
                 selection_run_id=selection_run_id,
                 owner_id=prepared_selection.owner_id,
+                tenant_id=tenant_id,
                 task_id=task_id,
             )
         )
@@ -559,6 +572,7 @@ def _save_results_and_publish_selection(
             _reactivate_selection_matches(
                 prepared_selection.cached_job_match_ids_by_job_id,
                 repo=repo,
+                owner_id=effective_owner_id,
                 tenant_id=effective_tenant_id,
             )
             _refresh_resume_match_set(
@@ -568,6 +582,7 @@ def _save_results_and_publish_selection(
                     fallback_active_job_ids=save_batch_result.active_job_ids,
                 ),
                 repo=repo,
+                owner_id=effective_owner_id,
                 tenant_id=effective_tenant_id,
             )
             selection_run_id = _publish_match_selection_run(
@@ -586,7 +601,7 @@ def _save_results_and_publish_selection(
         _run_llm_judge_for_selection(
             selection_run_id=selection_run_id,
             owner_id=prepared_selection.owner_id,
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
         )
     return save_batch_result, selection_run_id
 
@@ -652,6 +667,7 @@ def _reactivate_selection_matches(
     *,
     repo=None,
     tenant_id=None,
+    owner_id: Any = SYSTEM_OWNER_ID,
 ) -> int:
     match_ids = list(job_match_ids_by_job_id.values())
     if not match_ids:
@@ -661,10 +677,12 @@ def _reactivate_selection_matches(
             return _reactivate_selection_matches(
                 job_match_ids_by_job_id,
                 repo=scoped_repo,
+                owner_id=owner_id,
                 tenant_id=tenant_id,
             )
     reactivated_count = repo.match.activate_matches_by_ids(
         match_ids,
+        owner_id=owner_id,
         tenant_id=_effective_tenant_id(repo, tenant_id),
     )
     if reactivated_count != len(set(match_ids)):
@@ -709,6 +727,7 @@ def _send_run_notifications(
     selection_run_id: Optional[str],
     owner_id: Optional[str],
     task_id: Optional[str],
+    tenant_id: Optional[str] = None,
 ) -> int:
     """Send notifications for the committed selection run, if available."""
     _ensure_notification_service(ctx)
@@ -724,6 +743,7 @@ def _send_run_notifications(
         stop_event=stop_event,
         selection_run_id=selection_run_id,
         owner_id=owner_id,
+        tenant_id=tenant_id,
         task_id=task_id,
     )
 
@@ -1151,7 +1171,10 @@ def _run_matching_and_scoring(
             resume_fingerprint,
             should_re_extract,
         )
-        resolved_owner_id = getattr(structured_resume, "owner_id", None) or owner_id
+        stored_owner_id = getattr(structured_resume, "owner_id", None)
+        if owner_id is not None and stored_owner_id is not None and str(stored_owner_id) != str(owner_id):
+            raise ValueError("Requested resume does not belong to the matching owner")
+        resolved_owner_id = stored_owner_id or owner_id
         candidate_preferences = load_candidate_preferences(repo, resolved_owner_id)
 
         step_elapsed = time.time() - preparation_start
@@ -1173,6 +1196,7 @@ def _run_matching_and_scoring(
             reusable_match_dtos = _load_reusable_match_dtos(
                 repo,
                 resume_fingerprint,
+                owner_id=resolved_owner_id,
                 tenant_id=tenant_id,
                 candidate_preferences=candidate_preferences,
             )
@@ -1183,6 +1207,7 @@ def _run_matching_and_scoring(
             }
             matching_backlog_remaining = repo.count_pending_matching_jobs(
                 resume_fingerprint,
+                owner_id=resolved_owner_id,
                 tenant_id=tenant_id,
                 candidate_preferences=candidate_preferences,
             )
@@ -1453,9 +1478,11 @@ def _load_reusable_match_dtos(
     resume_fingerprint: str,
     tenant_id=None,
     candidate_preferences: Optional[Dict[str, Any]] = None,
+    owner_id: Optional[Any] = None,
 ) -> List[MatchResultDTO]:
     reusable_matches = repo.get_reusable_matches_for_resume(
         resume_fingerprint,
+        owner_id=owner_id,
         tenant_id=tenant_id,
     )
     if candidate_preferences:
@@ -1723,6 +1750,7 @@ def _refresh_resume_match_set(
     active_job_ids: frozenset[str] = frozenset(),
     repo=None,
     tenant_id=None,
+    owner_id: Any = SYSTEM_OWNER_ID,
 ) -> int:
     """Mark prior active matches stale after a successful refreshed save batch."""
     if repo is None:
@@ -1731,12 +1759,14 @@ def _refresh_resume_match_set(
                 resume_fingerprint,
                 active_job_ids=active_job_ids,
                 repo=scoped_repo,
+                owner_id=owner_id,
                 tenant_id=tenant_id,
             )
     invalidated_count = repo.match.invalidate_matches_for_resume_except(
         resume_fingerprint,
         active_job_ids=active_job_ids,
         reason="Matching pipeline rerun refreshed active match set",
+        owner_id=owner_id,
         tenant_id=_effective_tenant_id(repo, tenant_id),
     )
 

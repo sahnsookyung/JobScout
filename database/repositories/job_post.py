@@ -15,7 +15,7 @@ from core.embedding_contract import current_embedding_space
 from database.models import (
     JobMatch, JobPost, JobPostSource,
     JobRequirementUnit, JobRequirementUnitEmbedding,
-    JobBenefit, JobOfferingsProfile,
+    JobBenefit, JobOfferingsProfile, SYSTEM_OWNER_ID,
 )
 from database.repositories.base import BaseRepository
 from database.repositories.embedding_contract import job_embeddings_ready_clause
@@ -1052,6 +1052,7 @@ class JobPostRepository(BaseRepository):
         tenant_id: Optional[Any] = None,
         require_remote: Optional[bool] = None,
         exclude_reusable_resume_fingerprint: Optional[str] = None,
+        owner_id: Optional[Any] = None,
     ) -> List[Tuple[JobPost, float]]:
         distance_expr = JobPost.summary_embedding.cosine_distance(resume_embedding).label("distance")
 
@@ -1063,15 +1064,14 @@ class JobPostRepository(BaseRepository):
             job_embeddings_ready_clause(),
         )
 
-        if tenant_id is not None:
-            stmt = stmt.where(JobPost.tenant_id == tenant_id)
+        stmt = stmt.where(JobPost.tenant_id == tenant_id)
 
         if require_remote is not None:
             stmt = stmt.where(JobPost.is_remote == require_remote)
 
         if exclude_reusable_resume_fingerprint:
             stmt = stmt.where(
-                ~self._reusable_match_exists(exclude_reusable_resume_fingerprint)
+                ~self._reusable_match_exists(exclude_reusable_resume_fingerprint, owner_id=owner_id)
             )
 
         stmt = stmt.order_by(distance_expr)
@@ -1090,6 +1090,7 @@ class JobPostRepository(BaseRepository):
         tenant_id: Optional[Any] = None,
         require_remote: Optional[bool] = None,
         exclude_reusable_resume_fingerprint: Optional[str] = None,
+        owner_id: Optional[Any] = None,
     ) -> List[Tuple[JobPost, float, float]]:
         if not lexical_query.strip():
             return []
@@ -1117,15 +1118,14 @@ class JobPostRepository(BaseRepository):
             job_embeddings_ready_clause(),
         )
 
-        if tenant_id is not None:
-            stmt = stmt.where(JobPost.tenant_id == tenant_id)
+        stmt = stmt.where(JobPost.tenant_id == tenant_id)
 
         if require_remote is not None:
             stmt = stmt.where(JobPost.is_remote == require_remote)
 
         if exclude_reusable_resume_fingerprint:
             stmt = stmt.where(
-                ~self._reusable_match_exists(exclude_reusable_resume_fingerprint)
+                ~self._reusable_match_exists(exclude_reusable_resume_fingerprint, owner_id=owner_id)
             )
 
         stmt = stmt.order_by(lexical_rank.desc(), distance_expr)
@@ -1142,12 +1142,14 @@ class JobPostRepository(BaseRepository):
             for row in rows
         ]
 
-    def _reusable_match_exists(self, resume_fingerprint: str):
+    def _reusable_match_exists(self, resume_fingerprint: str, *, owner_id: Optional[Any] = None):
         """Return an EXISTS clause for a content-fresh match for the current job row."""
         return (
             select(JobMatch.id)
             .where(
                 JobMatch.job_post_id == JobPost.id,
+                JobMatch.owner_id == (owner_id or SYSTEM_OWNER_ID),
+                JobMatch.tenant_id.is_not_distinct_from(JobPost.tenant_id),
                 JobMatch.resume_fingerprint == resume_fingerprint,
                 JobMatch.job_content_hash == JobPost.content_hash,
                 JobMatch.embedding_space == current_embedding_space(),

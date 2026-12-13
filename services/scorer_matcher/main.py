@@ -42,6 +42,7 @@ from core.redis_streams import (
     set_task_state,
 )
 from database.models import JobPost
+from database.repositories.embedding_contract import job_embeddings_ready_clause
 from database.uow import job_uow
 from services.scorer_matcher.candidate_preferences import load_candidate_preferences
 from services.scorer_matcher.pipeline import run_matching_pipeline
@@ -134,33 +135,21 @@ def _job_preparation_stats(
     """Return user-safe active job preparation counts for pipeline visibility."""
     try:
         with job_uow() as repo:
-            active_filter = JobPost.status == "active"
-            if tenant_id is not None:
-                active_filter = active_filter & (JobPost.tenant_id == tenant_id)
-            jobs_seen = repo.db.scalar(
-                select(func.count(JobPost.id)).where(active_filter)
-            ) or 0
-            jobs_ready = repo.db.scalar(
-                select(func.count(JobPost.id)).where(
-                    active_filter,
-                    JobPost.is_extracted.is_(True),
-                    JobPost.is_embedded.is_(True),
-                    JobPost.summary_embedding.isnot(None),
-                )
-            ) or 0
-            pending_extraction = repo.db.scalar(
-                select(func.count(JobPost.id)).where(
-                    active_filter,
-                    JobPost.is_extracted.is_(False),
-                )
-            ) or 0
-            pending_embedding = repo.db.scalar(
-                select(func.count(JobPost.id)).where(
-                    active_filter,
-                    JobPost.is_extracted.is_(True),
-                    JobPost.is_embedded.is_(False),
-                )
-            ) or 0
+            extracted = JobPost.is_extracted.is_(True)
+            embedded = (
+                JobPost.is_embedded.is_(True)
+                & JobPost.summary_embedding.isnot(None)
+                & job_embeddings_ready_clause()
+            )
+            # One snapshot, including embedding generation and vector readiness.
+            jobs_seen, jobs_ready, pending_extraction, pending_embedding = repo.db.execute(
+                select(
+                    func.count(),
+                    func.count().filter(extracted, embedded),
+                    func.count().filter(~extracted),
+                    func.count().filter(extracted, ~embedded),
+                ).where(JobPost.status == "active", JobPost.tenant_id == tenant_id)
+            ).one()
             stats = {
                 "jobs_seen": int(jobs_seen),
                 "jobs_ready_to_score": int(jobs_ready),
@@ -169,9 +158,12 @@ def _job_preparation_stats(
             }
             if resume_fingerprint:
                 candidate_preferences = load_candidate_preferences(repo, owner_id)
-                processed_fresh = repo.count_reusable_matches_for_resume(resume_fingerprint, tenant_id=tenant_id)
+                processed_fresh = repo.count_reusable_matches_for_resume(
+                    resume_fingerprint, owner_id=owner_id, tenant_id=tenant_id,
+                )
                 pending_matching = repo.count_pending_matching_jobs(
                     resume_fingerprint,
+                    owner_id=owner_id,
                     candidate_preferences=candidate_preferences,
                     tenant_id=tenant_id,
                 )

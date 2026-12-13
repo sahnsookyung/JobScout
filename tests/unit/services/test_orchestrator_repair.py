@@ -192,6 +192,7 @@ def test_repair_uses_preference_aware_matching_backlog():
     load_preferences.assert_called_once_with(repo, "owner-1")
     repo.count_pending_matching_jobs.assert_called_once_with(
         "resume-fp",
+        owner_id="owner-1",
         tenant_id="tenant-1",
         candidate_preferences=preferences,
     )

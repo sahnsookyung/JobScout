@@ -10,7 +10,7 @@ from core.match_selection.contracts import (
     MatchSelectionItemSnapshot,
     MatchSelectionPolicySnapshot,
 )
-from database.models import JobMatch, JobPost, MatchSelectionItem, MatchSelectionRun
+from database.models import SYSTEM_OWNER_ID, JobMatch, JobPost, MatchSelectionItem, MatchSelectionRun
 from database.repositories.base import BaseRepository
 from database.repositories.match import match_visibility_clause
 
@@ -39,11 +39,13 @@ class MatchSelectionRepository(BaseRepository):
         self,
         resume_fingerprint: str,
         *,
-        tenant_id: Any = _TENANT_ID_UNSET,
+        tenant_id: Any = None,
+        owner_id: Any = SYSTEM_OWNER_ID,
     ) -> Optional[MatchSelectionRun]:
         stmt = (
             select(MatchSelectionRun)
             .where(
+                MatchSelectionRun.owner_id == owner_id,
                 MatchSelectionRun.resume_fingerprint == resume_fingerprint,
                 MatchSelectionRun.lifecycle_status == "committed",
                 MatchSelectionRun.is_current.is_(True),
