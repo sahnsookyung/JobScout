@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import requests
@@ -39,6 +41,12 @@ def _config(**overrides: Any) -> ExternalSeedFetcherConfig:
 
 
 class _FakeRedis:
+    def pipeline(self) -> nullcontext:
+        return nullcontext(MagicMock(
+            mget=lambda keys: [self.get(key) for key in keys], incr=self.incr, expire=self.expire,
+            set=lambda key, value, ex: self.setex(key, ex, value),
+        ))
+
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
         self.expirations: dict[str, int] = {}
@@ -179,6 +187,45 @@ def test_external_seed_client_signs_worker_request(monkeypatch) -> None:
     assert captured["timeout"] == 15.0
 
 
+@pytest.mark.parametrize("fields,code,delay", [
+    ({"success": False}, 502, None),
+    ({"status": "failed"}, 502, None),
+    ({"error": {"detail": "private upstream body"}}, 502, None),
+    ({"status": "rate_limited", "retry_after_seconds": 4.1}, 429, 5),
+])
+def test_worker_failure_in_http_success_is_not_an_empty_result(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], code: int, delay: int | None,
+) -> None:
+    payload = {**_worker_payload(), "jobs": [], **fields}
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _FakeResponse(payload))
+    with pytest.raises(ExternalSeedFetchError) as failure:
+        ExternalSeedFetcherClient(_config()).fetch_source("tokyodev")
+    assert failure.value.status_code == code
+    assert failure.value.retry_after_seconds == delay
+    assert "private" not in str(failure.value)
+
+
+def test_worker_empty_and_invalid_results_remain_distinct(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {**_worker_payload(), "jobs": []}
+    redis = _FakeRedis()
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _FakeResponse(payload))
+    monkeypatch.setattr(external_seed_fetcher, "_redis_or_error", lambda: redis)
+    monkeypatch.setattr(external_seed_fetcher, "_reserve_budget", lambda *args, **kwargs: (4, None))
+    monkeypatch.setattr(external_seed_fetcher, "_import_jobs", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(external_seed_fetcher, "report_incident", MagicMock())
+    cfg = _config()
+    summary = fetch_and_import_external_seed_source("tokyodev", config=cfg)
+    assert summary.status == "ok" and summary.fetched_count == 0
+    last_success = external_seed_fetcher._load_status(redis, None, "tokyodev")["last_success_at"]
+    payload.update(jobs=[{}], warnings=["private upstream body"])
+    with pytest.raises(ExternalSeedFetchError) as failure:
+        fetch_and_import_external_seed_source("tokyodev", config=cfg)
+    assert failure.value.failure_class == "invalid_jobs"
+    after = external_seed_fetcher._load_status(redis, None, "tokyodev")
+    assert after["status"] == "degraded" and after["last_success_at"] == last_success
+    assert "private" not in str(redis.values)
+
+
 def test_validate_fetch_payload_rejects_stale_duplicates_and_bad_jobs() -> None:
     fresh_date = datetime.now(timezone.utc).isoformat()
     stale_date = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
@@ -269,7 +316,9 @@ def test_fetch_and_import_uses_budget_safe_worker_path(monkeypatch) -> None:
     assert summary.success is True
     assert summary.fetched_count == 1
     assert summary.imported_count == 1
-    assert summary.skipped_count == 2
+    # The request limit is a ceiling, not a count of rejected records.
+    assert summary.skipped_count == 0
+    assert summary.status == "partial"
     assert summary.warnings == ("parser_warning",)
     assert metrics == [("tokyodev", "attempted"), ("tokyodev", "imported")]
 

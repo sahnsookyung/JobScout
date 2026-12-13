@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -13,7 +14,11 @@ from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
+from redis.exceptions import RedisError, WatchError
+from sqlalchemy.exc import SQLAlchemyError
 
+from core.http_retry import parse_retry_after
+from core.operational_alerts import report_incident
 from database.uow import job_uow
 from etl.import_models import NormalizedJobRecord
 from etl.orchestrator import JobETLService
@@ -58,12 +63,16 @@ class ExternalSeedFetchError(RuntimeError):
         *,
         status_code: int = 400,
         failure_class: str | None = None,
+        retry_after_seconds: int | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
         self.failure_class = failure_class or code
+        self.retry_after_seconds = retry_after_seconds
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -134,6 +143,7 @@ class ExternalSeedFetchResult:
     jobs: tuple[ExternalSeedJob, ...]
     warnings: tuple[str, ...] = ()
     request_id: str | None = None
+    skipped_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -499,6 +509,20 @@ def _validate_fetch_payload(
             status_code=502,
             failure_class="invalid_payload",
         )
+    # Some gateways return HTTP 200 even when the worker rejected the fetch.
+    status = str(payload.get("status") or "").strip().lower()
+    if status == "rate_limited":
+        hint = parse_retry_after(str(payload.get("retry_after_seconds") or ""))
+        raise ExternalSeedFetchError(
+            "external_seed_worker_error", _worker_failure_message(429),
+            status_code=429, failure_class="worker_http_429", retryable=True,
+            retry_after_seconds=math.ceil(hint) if hint else None,
+        )
+    if payload.get("success") is False or payload.get("error") or status in {"failed", "error"}:
+        raise ExternalSeedFetchError(
+            "external_seed_worker_error", _worker_failure_message(502),
+            status_code=502, failure_class="worker_error", retryable=True,
+        )
     if payload.get("schema_version") != SCHEMA_VERSION:
         raise ExternalSeedFetchError(
             "external_seed_invalid_schema",
@@ -532,7 +556,8 @@ def _validate_fetch_payload(
             failure_class="invalid_jobs",
         )
 
-    warnings = [str(item)[:160] for item in payload.get("warnings") or [] if item]
+    # Worker warnings may contain upstream bodies, URLs or other private text.
+    warnings = ["parser_warning"] if payload.get("warnings") else []
     seen: set[tuple[str, str]] = set()
     jobs: list[ExternalSeedJob] = []
     for raw_job in raw_jobs[: config.max_jobs_per_source]:
@@ -554,6 +579,7 @@ def _validate_fetch_payload(
         fetched_at=str(payload.get("fetched_at") or datetime.now(timezone.utc).isoformat()),
         upstream_url=upstream_url,
         jobs=tuple(jobs),
+        skipped_count=len(raw_jobs) - len(jobs),
         warnings=tuple(warnings),
         request_id=str(payload.get("request_id") or "") or None,
     )
@@ -618,24 +644,34 @@ class ExternalSeedFetcherClient:
                 headers=headers,
                 timeout=config.timeout_seconds,
                 stream=True,
+                allow_redirects=False,
             )
+            try:
+                status = response.status_code
+                if not 200 <= status < 300:
+                    hint = parse_retry_after(getattr(response, "headers", {}).get("Retry-After"))
+                    raise ExternalSeedFetchError(
+                        "external_seed_worker_error",
+                        _worker_failure_message(status),
+                        status_code=429 if status == 429 else 502,
+                        failure_class=f"worker_http_{status}",
+                        retryable=status in {408, 429} or status >= 500,
+                        retry_after_seconds=math.ceil(hint) if hint else None,
+                    )
+                body_bytes = _read_capped_response(response, RESPONSE_BODY_MAX_BYTES)
+            finally:
+                if hasattr(response, "close"):
+                    response.close()
         except requests.RequestException as exc:
+            timed_out = isinstance(exc, requests.Timeout)
             raise ExternalSeedFetchError(
                 "external_seed_request_failed",
-                "External seed fetcher request failed.",
-                status_code=502,
+                "The source timed out. Try again later." if timed_out else "The source could not be reached.",
+                status_code=504 if timed_out else 502,
                 failure_class=exc.__class__.__name__,
-            ) from exc
+                retryable=True,
+            ) from None
 
-        if response.status_code >= 400:
-            raise ExternalSeedFetchError(
-                "external_seed_worker_error",
-                "External seed fetcher returned an error.",
-                status_code=502,
-                failure_class=f"worker_http_{response.status_code}",
-            )
-
-        body_bytes = _read_capped_response(response, RESPONSE_BODY_MAX_BYTES)
         try:
             payload = json.loads(body_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -653,23 +689,27 @@ class ExternalSeedFetcherClient:
         )
 
 
+def _worker_failure_message(status: int) -> str:
+    if status == 429:
+        return "The source is rate limited. Wait for the cooldown before fetching again."
+    if status in {401, 403}:
+        return "The fetch service rejected access. Ask an administrator to check the worker credentials."
+    if status in {404, 410} or 300 <= status < 400:
+        return "The fetch endpoint has changed. Ask an administrator to check the worker URL."
+    if status >= 500 or status == 408:
+        return "The fetch service is temporarily unavailable. Try again later."
+    return "The fetch service rejected the request. Check the source configuration."
+
+
 def _tenant_key(tenant_id: Any | None) -> str:
     raw = str(tenant_id or "local")
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def _quota_key(name: str, *, source: str | None = None) -> str:
-    window = int(time.time()) // DAILY_WINDOW_SECONDS
+def _quota_key(name: str, *, window: int, source: str | None = None) -> str:
     if source:
         return f"external_seed_fetch:quota:{window}:source:{source}"
     return f"external_seed_fetch:quota:{window}:{name}"
-
-
-def _incr_with_ttl(redis_client: Any, key: str, ttl_seconds: int) -> int:
-    count = int(redis_client.incr(key))
-    if count == 1:
-        redis_client.expire(key, ttl_seconds)
-    return count
 
 
 def _redis_or_error() -> Any:
@@ -686,6 +726,7 @@ def _redis_or_error() -> Any:
                 "External seed quota enforcement is unavailable.",
                 status_code=503,
                 failure_class=exc.__class__.__name__,
+                retryable=True,
             ) from exc
         logger.warning("External seed Redis controls unavailable outside production.")
         return None
@@ -715,11 +756,15 @@ def _record_status(
 ) -> None:
     if redis_client is None:
         return
+    now = datetime.now(timezone.utc).isoformat()
+    last_success = now if status in {"ok", "partial"} else _load_status(
+        redis_client, tenant_id, source
+    ).get("last_success_at")
     payload = {
         "source": source,
         "status": status,
-        "last_attempt_at": datetime.now(timezone.utc).isoformat(),
-        "last_success_at": datetime.now(timezone.utc).isoformat() if status == "ok" else None,
+        "last_attempt_at": now,
+        "last_success_at": last_success,
         "fetched_count": fetched_count,
         "imported_count": imported_count,
         "skipped_count": skipped_count,
@@ -728,11 +773,14 @@ def _record_status(
         "next_eligible_at": next_eligible_at,
         "budget_remaining": budget_remaining,
     }
-    redis_client.setex(
-        _status_key(tenant_id, source),
-        STATUS_TTL_SECONDS,
-        json.dumps(payload, sort_keys=True),
-    )
+    try:
+        redis_client.setex(
+            _status_key(tenant_id, source),
+            STATUS_TTL_SECONDS,
+            json.dumps(payload, sort_keys=True),
+        )
+    except RedisError:
+        logger.warning("Could not update the external fetch status.")
 
 
 def _record_metric(source: str, outcome: str) -> None:
@@ -747,12 +795,22 @@ def _record_metric(source: str, outcome: str) -> None:
 def _load_status(redis_client: Any, tenant_id: Any | None, source: str) -> dict[str, Any]:
     if redis_client is None:
         return {}
-    raw = redis_client.get(_status_key(tenant_id, source))
-    if not raw:
-        return {}
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
+        raw = redis_client.get(_status_key(tenant_id, source))
+        if not raw:
+            return {}
+        status = json.loads(raw)
+        if not isinstance(status, dict):
+            return {"status": "invalid_status"}
+        if "warnings" in status:
+            status["warnings"] = [
+                warning if warning in ("missing_required_field", "invalid_job_shape", "duplicate_job", "stale_job")
+                else "parser_warning" for warning in (status["warnings"] or [])[:10]
+            ]
+        return status
+    except RedisError:
+        return {"status": "unavailable"}
+    except (json.JSONDecodeError, TypeError):
         return {"status": "invalid_status"}
 
 
@@ -766,49 +824,53 @@ def _reserve_budget(
     if redis_client is None:
         return None, None
 
-    now = time.time()
+    # Check both daily counters and the per-tenant cooldown in one reservation.
+    # A rejected call must not consume another source's remaining budget.
     interval_key = f"external_seed_fetch:interval:{_tenant_key(tenant_id)}:{source}"
-    existing_next = redis_client.get(interval_key)
-    if existing_next:
+    for _ in range(5):
+        now = time.time()
+        window = int(now) // DAILY_WINDOW_SECONDS
+        global_key = _quota_key("global", window=window)
+        source_key = _quota_key("source", window=window, source=source)
         try:
-            next_epoch = float(existing_next)
-        except ValueError:
-            next_epoch = 0.0
-        if next_epoch > now:
-            return None, _iso_from_epoch(next_epoch)
-
-    global_count = _incr_with_ttl(
-        redis_client,
-        _quota_key("global"),
-        DAILY_WINDOW_SECONDS + 60,
+            with redis_client.pipeline() as pipe:
+                pipe.watch(interval_key, global_key, source_key)
+                # Read one snapshot even on early returns that do not EXEC.
+                existing_next, global_count, source_count = pipe.mget([interval_key, global_key, source_key])
+                try:
+                    next_epoch = float(existing_next or 0)
+                except ValueError:
+                    next_epoch = 0
+                if math.isfinite(next_epoch) and next_epoch > now:
+                    return None, _iso_from_epoch(next_epoch)
+                remaining = min(
+                    config.max_calls_per_day - int(global_count or 0),
+                    config.max_calls_per_source_per_day - int(source_count or 0),
+                )
+                if remaining <= 0:
+                    raise ExternalSeedFetchError(
+                        "external_seed_budget_exhausted",
+                        "External seed fetch budget is exhausted until the next UTC day.",
+                        status_code=429, failure_class="budget_exhausted", retryable=True,
+                        retry_after_seconds=math.ceil((window + 1) * DAILY_WINDOW_SECONDS - now),
+                    )
+                interval = max(1, config.min_interval_minutes * 60)
+                next_epoch = now + interval
+                pipe.multi()
+                for key in (global_key, source_key):
+                    pipe.incr(key)
+                    pipe.expire(key, DAILY_WINDOW_SECONDS + 60)
+                pipe.set(interval_key, str(next_epoch), ex=interval)
+                pipe.execute()
+                return remaining - 1, _iso_from_epoch(next_epoch)
+        except WatchError:
+            continue
+        except (RedisError, ValueError, OverflowError):
+            break
+    raise ExternalSeedFetchError(
+        "external_seed_quota_unavailable", "Source quota verification is temporarily unavailable.",
+        status_code=503, failure_class="quota_unavailable", retryable=True,
     )
-    source_count = _incr_with_ttl(
-        redis_client,
-        _quota_key("source", source=source),
-        DAILY_WINDOW_SECONDS + 60,
-    )
-    remaining = min(
-        max(config.max_calls_per_day - global_count, 0),
-        max(config.max_calls_per_source_per_day - source_count, 0),
-    )
-    if (
-        global_count > config.max_calls_per_day
-        or source_count > config.max_calls_per_source_per_day
-    ):
-        raise ExternalSeedFetchError(
-            "external_seed_budget_exhausted",
-            "External seed fetch budget is exhausted for the current window.",
-            status_code=429,
-            failure_class="budget_exhausted",
-        )
-
-    next_epoch = now + (config.min_interval_minutes * 60)
-    redis_client.setex(
-        interval_key,
-        max(config.min_interval_minutes * 60, 1),
-        str(next_epoch),
-    )
-    return remaining, _iso_from_epoch(next_epoch)
 
 
 def _import_jobs(
@@ -909,13 +971,27 @@ def fetch_and_import_external_seed_source(
         fetch_client = client or ExternalSeedFetcherClient(cfg)
         _record_metric(normalized_source, "attempted")
         result = fetch_client.fetch_source(normalized_source, limit=limit)
-        imported = _import_jobs(result, tenant_id=tenant_id)
+        if not result.jobs and any(
+            warning in {"invalid_job_shape", "missing_required_field"} for warning in result.warnings
+        ):
+            raise ExternalSeedFetchError(
+                "external_seed_invalid_jobs", "The source returned no usable job records. Check the parser.",
+                status_code=502, failure_class="invalid_jobs",
+            )
+        try:
+            imported = _import_jobs(result, tenant_id=tenant_id)
+        except (SQLAlchemyError, ValueError):
+            raise ExternalSeedFetchError(
+                "external_seed_import_failed", "Jobs were fetched but could not be saved. Check the import service.",
+                status_code=503, failure_class="ingest_failed", retryable=True,
+            ) from None
         _record_metric(normalized_source, "imported")
-        skipped = max(0, int(limit or cfg.max_jobs_per_source) - len(result.jobs))
+        skipped = result.skipped_count
+        status = "partial" if result.warnings or skipped else "ok"
         summary = ExternalSeedFetchSummary(
             success=True,
             source=normalized_source,
-            status="ok",
+            status=status,
             fetched_count=len(result.jobs),
             imported_count=imported,
             skipped_count=skipped,
@@ -927,7 +1003,7 @@ def fetch_and_import_external_seed_source(
             redis_client,
             tenant_id=tenant_id,
             source=normalized_source,
-            status="ok",
+            status=status,
             fetched_count=len(result.jobs),
             imported_count=imported,
             skipped_count=skipped,
@@ -937,6 +1013,37 @@ def fetch_and_import_external_seed_source(
         )
         return summary
     except ExternalSeedFetchError as exc:
+        if exc.retryable and next_eligible_at is not None:
+            cooldown = math.ceil(datetime.fromisoformat(next_eligible_at).timestamp() - time.time())
+            if (exc.retry_after_seconds or 0) > cooldown:
+                until = time.time() + exc.retry_after_seconds
+                next_eligible_at = _iso_from_epoch(until)
+                if redis_client is not None:
+                    try:
+                        redis_client.setex(
+                            f"external_seed_fetch:interval:{_tenant_key(tenant_id)}:{normalized_source}",
+                            exc.retry_after_seconds, str(until),
+                        )
+                    except RedisError:
+                        logger.warning("Could not extend the source cooldown.")
+            elif cooldown > 0:
+                exc.retry_after_seconds = cooldown
+        if exc.retry_after_seconds and next_eligible_at is None:
+            next_eligible_at = _iso_from_epoch(time.time() + exc.retry_after_seconds)
+        if exc.failure_class not in {"budget_exhausted", "min_interval"}:
+            category = {
+                "worker_http_429": "rate_limit", "worker_http_401": "invalid_auth",
+                "worker_http_403": "invalid_auth", "worker_http_404": "endpoint_not_found",
+                "worker_http_410": "endpoint_not_found", "ingest_failed": "ingest_failed",
+                "worker_error": "unavailable",
+            }.get(exc.failure_class, "invalid_response")
+            if exc.status_code == 504:
+                category = "timeout"
+            elif exc.failure_class.startswith("worker_http_5") or exc.code in {
+                "external_seed_request_failed", "external_seed_quota_unavailable",
+            }:
+                category = "unavailable"
+            report_incident("scraper", category, provider=normalized_source, retry_after_seconds=exc.retry_after_seconds)
         metric_outcome = (
             "rate_limited"
             if exc.status_code == 429 or exc.failure_class in {"budget_exhausted", "min_interval"}
@@ -947,7 +1054,7 @@ def fetch_and_import_external_seed_source(
             redis_client,
             tenant_id=tenant_id,
             source=normalized_source,
-            status="degraded",
+            status="rate_limited" if exc.status_code == 429 else "degraded",
             failure_class=exc.failure_class,
             next_eligible_at=next_eligible_at,
             budget_remaining=budget_remaining,
