@@ -28,6 +28,19 @@ def deliveries(redis_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[tupl
             client.delete(key)
 
 
+def test_backlog_distinguishes_retained_pending_and_unread_entries(
+    deliveries: tuple[Redis, str],
+) -> None:
+    redis, key = deliveries
+    for i in range(3):
+        redis.xadd(key, {"task_id": f"task-{i}"})
+    [(_, messages)] = redis.xreadgroup("group", "worker", {key: ">"}, count=2)
+    redis.xack(key, "group", messages[0][0])
+    assert streams.get_stream_backlog(key) == {
+        "stream": key, "length": 3, "pending": 1, "undelivered": 1, "consumers": 1, "groups": 1,
+    }
+
+
 def test_recovery_skips_fresh_prefix_and_never_claims_a_second_delivery(
     deliveries: tuple[Redis, str],
 ) -> None:

@@ -430,32 +430,25 @@ def get_stream_info(stream: str) -> dict:
 
 
 def get_stream_backlog(stream: str) -> dict:
-    """Get pending message count and queue depth for a stream.
-    
-    Args:
-        stream: Stream name
-        
-    Returns:
-        Dict with stream stats:
-        - stream: Stream name
-        - length: Total messages ever added
-        - pending: Messages pending acknowledgment
-        - consumers: Number of active consumers
-        - groups: Number of consumer groups
-    """
+    """Report retained entries and outstanding deliveries across consumer groups."""
     client = get_redis_client()
     try:
         info = client.xinfo_stream(stream)
+        groups = client.xinfo_groups(stream)
+        # Acknowledgements leave entries in the stream. Redis reports delivery
+        # state per group and can return null lag after a trim or cursor reset.
+        lags = [group.get("lag") for group in groups]
         return {
             "stream": stream,
             "length": info.get("length", 0),
-            "pending": info.get("pending", 0),
-            "consumers": info.get("consumers", 0),
-            "groups": info.get("groups", 0),
+            "pending": sum(group["pending"] for group in groups),
+            "undelivered": None if None in lags else sum(lags),
+            "consumers": sum(group["consumers"] for group in groups),
+            "groups": len(groups),
         }
     except redis.ResponseError as e:
         if "no such key" in str(e).lower() or "err no such key" in str(e).lower():
-            return {"stream": stream, "length": 0, "pending": 0, "consumers": 0, "groups": 0}
+            return {"stream": stream, "length": 0, "pending": 0, "undelivered": 0, "consumers": 0, "groups": 0}
         raise
 
 
@@ -482,10 +475,11 @@ def log_stream_backlogs() -> None:
     backlogs = get_all_stream_backlogs()
     for stream_name, stats in backlogs.items():
         logger.info(
-            "📊 Stream backlog: %s - length=%d, pending=%d, consumers=%d, groups=%d",
+            "📊 Stream backlog: %s - retained=%d, pending=%d, undelivered=%s, registered consumers=%d, groups=%d",
             stream_name,
             stats.get("length", 0),
             stats.get("pending", 0),
+            stats.get("undelivered"),
             stats.get("consumers", 0),
             stats.get("groups", 0),
         )

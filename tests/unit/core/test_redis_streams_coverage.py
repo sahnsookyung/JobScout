@@ -317,7 +317,7 @@ class TestGetStreamBacklog:
         with patch("core.redis_streams.get_redis_client", return_value=mock_client):
             result = get_stream_backlog("my-stream")
 
-        assert result == {"stream": "my-stream", "length": 0, "pending": 0, "consumers": 0, "groups": 0}
+        assert result == {"stream": "my-stream", "length": 0, "pending": 0, "undelivered": 0, "consumers": 0, "groups": 0}
 
     def test_other_response_error_reraised(self):
         from core.redis_streams import get_stream_backlog
@@ -333,11 +333,10 @@ class TestGetStreamBacklog:
         from core.redis_streams import get_stream_backlog
 
         mock_client = MagicMock()
-        mock_client.xinfo_stream.return_value = {
-            "length": 5, "pending": 2, "consumers": 3, "groups": 1
-        }
+        mock_client.xinfo_stream.return_value = {"length": 5, "groups": 1}
+        mock_client.xinfo_groups.return_value = [{"pending": 2, "consumers": 3, "lag": 1}]
 
         with patch("core.redis_streams.get_redis_client", return_value=mock_client):
             result = get_stream_backlog("my-stream")
 
-        assert result == {"stream": "my-stream", "length": 5, "pending": 2, "consumers": 3, "groups": 1}
+        assert result == {"stream": "my-stream", "length": 5, "pending": 2, "undelivered": 1, "consumers": 3, "groups": 1}

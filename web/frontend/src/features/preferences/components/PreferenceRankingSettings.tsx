@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Minus, Plus } from 'lucide-react';
 
+import { useAuth } from '@/features/auth/useAuth';
 import { usePolicy } from '@/hooks/usePolicy';
 import { pipelineRunsApi } from '@/services/pipelineRunsApi';
 import { privateQuerySignal } from '@/services/queryClient';
@@ -10,14 +11,20 @@ import { RANKING_MODE_OPTIONS } from '@/utils/constants';
 
 export function PreferenceRankingSettings() {
     const scope = privateQuerySignal();
+    const { user, isReady } = useAuth();
     const { policy, isLoading, updatePolicy, updatePolicyAsync, isUpdatingPolicy } = usePolicy();
+    const localBypass = !user && !import.meta.env.PROD && !import.meta.env.VITE_GOOGLE_CLIENT_ID
+        && String(import.meta.env.VITE_AUTH_REQUIRED ?? '').toLowerCase() !== 'true';
+    const showQueue = isReady && (localBypass || user?.is_platform_admin === true)
+        && Boolean(policy?.llm_judge_available);
     const llmQueueStatus = useQuery({
         queryKey: ['llm-evaluation-queue'],
         queryFn: async () => {
             const response = await pipelineRunsApi.getLlmEvaluationQueueStatus();
             return response.data;
         },
-        enabled: Boolean(policy?.llm_judge_available),
+        enabled: showQueue,
+        refetchInterval: 30_000,
     });
     const [rankingMode, setRankingMode] = useState<RankingMode>('balanced');
     const [balancedPreferencePercent, setBalancedPreferencePercent] = useState(60);
@@ -87,10 +94,12 @@ export function PreferenceRankingSettings() {
         Boolean(policy?.llm_judge_auto_enqueue_enabled) !== llmJudgeAutoEnqueueEnabled ||
         Number(policy?.llm_judge_top_n ?? 5) !== llmJudgeTopN
     );
-    const queueBacklog = Number(llmQueueStatus.data?.queued ?? 0)
-        + Number(llmQueueStatus.data?.scheduled ?? 0)
-        + Number(llmQueueStatus.data?.db_pending ?? 0)
-        + Number(llmQueueStatus.data?.db_retryable_failed ?? 0);
+    // A disabled query can still return cached operator data. Database rows
+    // also overlap with queued jobs, so report the RQ counts separately.
+    const queue = showQueue ? llmQueueStatus.data : undefined;
+    const queueSummary = !queue ? '' : queue.paused ? 'Queue paused'
+        : queue.ready === false ? 'Queue unavailable'
+        : `${queue.queued} queued · ${queue.scheduled} scheduled`;
 
     const handleRankingModeChange = (value: RankingMode) => {
         hasUserAdjustedRankingSettings.current = true;
@@ -318,7 +327,7 @@ export function PreferenceRankingSettings() {
 
                     <div className="mt-4 flex items-center justify-between gap-3">
                         <span className="text-[12px] text-ink-muted">
-                            {llmApplyMessage || (llmQueueStatus.data ? `${queueBacklog} queued` : '')}
+                            {llmApplyMessage || queueSummary}
                         </span>
                         <button
                             type="button"

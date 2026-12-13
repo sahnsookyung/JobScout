@@ -870,17 +870,17 @@ class TestGetStreamBacklog:
 
     def test_returns_stream_stats(self, mock_redis):
         """Test returns stream statistics."""
-        mock_redis.xinfo_stream.return_value = {
-            "length": 100,
-            "pending": 10,
-            "consumers": 3,
-            "groups": 2
-        }
+        mock_redis.xinfo_stream.return_value = {"length": 100, "groups": 2}
+        mock_redis.xinfo_groups.return_value = [
+            {"pending": 3, "consumers": 2, "lag": 8},
+            {"pending": 7, "consumers": 1, "lag": None},
+        ]
 
         from core.redis_streams import get_stream_backlog
         result = get_stream_backlog("test-stream")
 
         assert result["length"] == 100
+        assert result["undelivered"] is None
         assert result["pending"] == 10
         assert result["consumers"] == 3
         assert result["groups"] == 2

@@ -9,17 +9,17 @@ import { PreferenceRankingSettings } from '@/features/preferences/components/Pre
 import { clearPrivateQueryCache } from '@/services/queryClient';
 
 vi.mock('@/hooks/usePolicy');
+const { auth, queueQuery } = vi.hoisted(() => ({
+    auth: { user: { is_platform_admin: false }, isReady: true },
+    queueQuery: vi.fn(() => ({
+        data: { queued: 2, scheduled: 1, db_pending: 3, db_retryable_failed: 2, ready: true },
+        isLoading: false,
+    })),
+}));
+vi.mock('@/features/auth/useAuth', () => ({ useAuth: () => auth }));
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
     ...await importOriginal<typeof import('@tanstack/react-query')>(),
-    useQuery: () => ({
-        data: {
-            queued: 0,
-            scheduled: 0,
-            db_pending: 0,
-            db_retryable_failed: 0,
-        },
-        isLoading: false,
-    }),
+    useQuery: queueQuery,
 }));
 vi.mock('lucide-react', () => ({
     Sliders: () => <svg data-testid="sliders-icon" />,
@@ -179,6 +179,21 @@ describe('PolicyPanel', () => {
     });
 
     describe('interactions', () => {
+        it('limits queue counts to administrators and hides cached counts on account changes', () => {
+            mockUsePolicy.mockReturnValue({
+                ...defaultHook,
+                policy: { min_fit: 50, top_k: 10, min_jd_required_coverage: null, llm_judge_available: true },
+            });
+            auth.user.is_platform_admin = true;
+            const { rerender } = render(<PreferenceRankingSettings />);
+            auth.user.is_platform_admin = false;
+            expect(queueQuery).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: true }));
+            expect(screen.getByText('2 queued · 1 scheduled')).toBeTruthy();
+            rerender(<PreferenceRankingSettings />);
+            expect(queueQuery).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+            expect(screen.queryByText(/queued ·/)).toBeNull();
+        });
+
         it('calls applyPreset when Strict preset is clicked', () => {
             render(<PolicyPanel />);
             fireEvent.click(screen.getByText('Strict'));
