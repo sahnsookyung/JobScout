@@ -18,7 +18,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
@@ -63,19 +63,24 @@ except ValueError:
 
 
 def _redact_redis_url(redis_url: str) -> str:
-    """Return a log-safe Redis URL without exposing its password."""
+    """Keep only connection details safe to print at startup."""
     try:
         parsed = urlsplit(redis_url)
-        if parsed.password is None:
-            return redis_url
-
-        credentials, host = parsed.netloc.rsplit("@", 1)
-        username, separator, _password = credentials.partition(":")
-        if not separator:
+        if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname:
             return "<unparseable>"
-
-        safe_netloc = f"{username}:***@{host}"
-        return parsed._replace(netloc=safe_netloc).geturl()
+        safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
+        if parsed.password is not None:
+            safe_netloc = f"{parsed.username or ''}:***@{safe_netloc}"
+        safe_query = urlencode([
+            (key, value) for key, value in parse_qsl(parsed.query)
+            if key == "ssl_cert_reqs" and value in {"required", "optional", "none"}
+        ])
+        return parsed._replace(
+            netloc=safe_netloc,
+            path=parsed.path if parsed.path.removeprefix("/").isdigit() else "",
+            query=safe_query,
+            fragment="",
+        ).geturl()
     except ValueError:
         return "<unparseable>"
 

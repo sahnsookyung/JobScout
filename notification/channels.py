@@ -32,6 +32,7 @@ from email.mime.multipart import MIMEMultipart
 import urllib.parse
 import ipaddress
 import socket
+import ssl
 from urllib.parse import urljoin
 
 from core.auth import _current_environment
@@ -66,7 +67,7 @@ def _validate_channel_file_path(file_path: str) -> bool:
     """
     try:
         # Resolve to absolute path
-        abs_path = os.path.abspath(os.path.expanduser(file_path))
+        abs_path = os.path.realpath(os.path.abspath(os.path.expanduser(file_path)))
         
         # Check if path exists and is a file
         if not os.path.isfile(abs_path):
@@ -75,7 +76,7 @@ def _validate_channel_file_path(file_path: str) -> bool:
         
         # Check if path is within allowed directories
         for allowed_dir in ALLOWED_CHANNEL_DIRS:
-            allowed_abs = os.path.abspath(os.path.expanduser(allowed_dir))
+            allowed_abs = os.path.realpath(os.path.abspath(os.path.expanduser(allowed_dir)))
             if abs_path.startswith(allowed_abs + os.sep) or abs_path == allowed_abs:
                 return True
         
@@ -103,7 +104,7 @@ def _validate_webhook_url(url: str) -> bool:
         allowed_schemes = ("http", "https") if allow_dev_http else ("https",)
 
         if parsed.scheme not in allowed_schemes:
-            logger.error(f"Invalid URL scheme: {parsed.scheme}")
+            logger.error("Invalid URL scheme")
             return False
 
         # Check hostname
@@ -111,8 +112,11 @@ def _validate_webhook_url(url: str) -> bool:
             logger.error("URL missing hostname")
             return False
 
-        if parsed.username or parsed.password:
+        if parsed.username is not None or parsed.password is not None:
             logger.error("Webhook URL must not include credentials")
+            return False
+
+        if parsed.port == 0 or "\\" in parsed.netloc:
             return False
 
         allow_private_hosts = allow_dev_http
@@ -120,15 +124,17 @@ def _validate_webhook_url(url: str) -> bool:
         # Resolve hostname to IP
         try:
             addrinfo = socket.getaddrinfo(parsed.hostname, None)
+            if not addrinfo:
+                return False
             for _, _, _, _, sockaddr in addrinfo:
                 ip = ipaddress.ip_address(sockaddr[0])
                 
                 # Check for private/reserved IPs
                 if (
                     not allow_private_hosts
-                    and (ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local)
+                    and (not ip.is_global or ip.is_multicast or ip.is_reserved)
                 ):
-                    logger.error(f"URL resolves to private/reserved IP: {ip}")
+                    logger.error("URL resolves to a non-public address")
                     return False
         except socket.gaierror:
             logger.error("Could not resolve webhook URL hostname")
@@ -136,7 +142,7 @@ def _validate_webhook_url(url: str) -> bool:
         
         return True
     except Exception:
-        logger.exception("URL validation error")
+        logger.error("URL validation error")
         return False
 
 
@@ -206,7 +212,10 @@ def _masked_recipient_for_log(channel_type: str, recipient: str) -> str:
     if channel_type == "email":
         return _mask_email(recipient)
     if channel_type in {"discord", "webhook"}:
-        parsed = urllib.parse.urlparse(recipient)
+        try:
+            parsed = urllib.parse.urlparse(recipient)
+        except ValueError:
+            return "***"
         if parsed.scheme and parsed.hostname:
             return f"{parsed.scheme}://{parsed.hostname}/***"
         return "***"
@@ -295,15 +304,15 @@ def _build_email_job_links(job: Dict[str, Any], metadata: Dict[str, Any]) -> Lis
 
 def _app_url(path: str, metadata: Dict[str, Any]) -> str:
     """Build an app URL from metadata base_url, falling back to a relative path."""
-    base_url = str(metadata.get("base_url") or "").strip()
-    if not base_url:
-        return html.escape(path, quote=True)
-    return html.escape(urljoin(base_url.rstrip("/") + "/", path.lstrip("/")), quote=True)
+    return html.escape(_app_url_raw(path, metadata), quote=True)
 
 
 def _app_url_raw(path: str, metadata: Dict[str, Any]) -> str:
     """Build an unescaped app URL for non-HTML notification formats."""
     base_url = str(metadata.get("base_url") or "").strip()
+    if metadata.get("tenant_id"):
+        separator = "&" if "?" in path else "?"
+        path += separator + urllib.parse.urlencode({"tenant_id": metadata["tenant_id"]})
     if not base_url:
         return path
     return urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
@@ -518,9 +527,9 @@ class EmailChannel(NotificationChannel):
                 msg['Subject'] = subject
                 msg.attach(MIMEText(body, 'plain'))
             
-            with smtplib.SMTP(smtp_server, smtp_port) as server:
+            with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
                 if use_tls:
-                    server.starttls()
+                    server.starttls(context=ssl.create_default_context())
                 if username and password:
                     server.login(username, password)
                 server.send_message(msg)
@@ -531,16 +540,16 @@ class EmailChannel(NotificationChannel):
         except (TerminalNotificationError, TransientNotificationError):
             raise
 
-        except (smtplib.SMTPException, OSError) as e:
+        except (smtplib.SMTPException, OSError):
             raise TransientNotificationError(
-                f"Failed to send email to {_mask_email(recipient)}: {e}",
+                "Failed to send email",
                 failure_class="email_transport",
-            ) from e
-        except Exception as e:
+            ) from None
+        except Exception:
             raise TransientNotificationError(
-                f"Failed to send email to {_mask_email(recipient)}: {e}",
+                "Failed to prepare email",
                 failure_class="email_unknown",
-            ) from e
+            ) from None
     
     def _build_html_body(self, subject: str, job_contents: List[Dict], metadata: Dict) -> str:
         """Build HTML email body for job notifications."""
@@ -591,8 +600,7 @@ class DiscordChannel(NotificationChannel):
         return True
 
     def _validate_discord_webhook_url(self, webhook_url: str) -> bool:
-        parsed = urllib.parse.urlparse(webhook_url)
-        if parsed.scheme != "https":
+        if not webhook_url.lower().startswith("https://"):
             logger.error("Discord webhook URL must use HTTPS")
             return False
         return _validate_webhook_url(webhook_url)
@@ -693,7 +701,7 @@ class DiscordChannel(NotificationChannel):
                 'allowed_mentions': {'parse': []},
             }
             
-            response = requests.post(webhook_url, json=payload, timeout=30)
+            response = requests.post(webhook_url, json=payload, timeout=30, allow_redirects=False)
             
             # Handle rate limiting (HTTP 429)
             if response.status_code == 429:
@@ -703,25 +711,27 @@ class DiscordChannel(NotificationChannel):
                     retry_after=retry_after
                 )
             
+            if response.status_code in range(300, 400):
+                raise NotificationConfigurationError("Discord redirects are not allowed")
             response.raise_for_status()
             
             logger.info(f"Discord message sent ({len(embeds)} embed(s))")
             return True
         
-        except RateLimitException:
+        except (RateLimitException, TerminalNotificationError):
             # Re-raise rate limit exceptions to be handled by the worker
             raise
         
-        except requests.RequestException as e:
+        except requests.RequestException:
             raise TransientNotificationError(
-                f"Failed to send Discord message: {e}",
+                "Failed to send Discord message",
                 failure_class="discord_transport",
-            ) from e
-        except Exception as e:
+            ) from None
+        except Exception:
             raise TransientNotificationError(
-                f"Failed to send Discord message: {e}",
+                "Failed to prepare Discord message",
                 failure_class="discord_unknown",
-            ) from e
+            ) from None
 
 
 class TelegramChannel(NotificationChannel):
@@ -803,7 +813,7 @@ class TelegramChannel(NotificationChannel):
                 'disable_web_page_preview': False
             }
             
-            response = requests.post(api_url, json=payload, timeout=30)
+            response = requests.post(api_url, json=payload, timeout=30, allow_redirects=False)
             
             # Handle rate limiting (HTTP 429)
             if response.status_code == 429:
@@ -814,17 +824,17 @@ class TelegramChannel(NotificationChannel):
                 )
             
             if response.status_code == 200:
-                logger.info(f"Telegram message sent to {recipient}")
+                logger.info("Telegram message sent")
                 return True
             elif response.status_code >= 500:
                 # 5xx — server-side error, worth retrying
                 raise TransientNotificationError(
-                    f"Telegram API error: {response.status_code} — {response.text}"
+                    f"Telegram API error ({response.status_code})"
                 )
             else:
                 # 4xx (bad token, bad chat_id, etc.) — won't succeed on retry
                 raise NotificationConfigurationError(
-                    f"Telegram API rejected message ({response.status_code}): {response.text}"
+                    f"Telegram API rejected message ({response.status_code})"
                 )
         
         except RateLimitException:
@@ -833,16 +843,16 @@ class TelegramChannel(NotificationChannel):
         except (TerminalNotificationError, TransientNotificationError):
             raise
 
-        except requests.RequestException as e:
+        except requests.RequestException:
             raise TransientNotificationError(
-                f"Failed to send Telegram message: {e}",
+                "Failed to send Telegram message",
                 failure_class="telegram_transport",
-            ) from e
-        except Exception as e:
+            ) from None
+        except Exception:
             raise TransientNotificationError(
-                f"Failed to send Telegram message: {e}",
+                "Failed to prepare Telegram message",
                 failure_class="telegram_unknown",
-            ) from e
+            ) from None
     
     def _build_rich_message(self, subject: str, job_contents: List[Dict], metadata: Dict) -> str:
         """Build rich HTML message for Telegram."""
@@ -876,7 +886,7 @@ class WebhookChannel(NotificationChannel):
             
             if not _validate_webhook_url(webhook_url):
                 raise NotificationConfigurationError(
-                    f"Invalid or unsafe webhook URL: {webhook_url}"
+                    "Invalid or unsafe webhook URL"
                 )
             
             headers = {
@@ -921,28 +931,29 @@ class WebhookChannel(NotificationChannel):
                 webhook_url,
                 json=payload,
                 headers=headers,
-                timeout=30
+                timeout=30,
+                allow_redirects=False,
             )
+            if response.status_code in range(300, 400):
+                raise NotificationConfigurationError("Webhook redirects are not allowed")
             response.raise_for_status()
             
-            parsed = urllib.parse.urlparse(webhook_url)
-            safe_url = f"{parsed.scheme}://{parsed.hostname}{parsed.path}"
-            logger.info(f"Webhook sent to {safe_url}")
+            logger.info("Webhook sent")
             return True
 
         except (TerminalNotificationError, TransientNotificationError):
             raise
 
-        except requests.RequestException as e:
+        except requests.RequestException:
             raise TransientNotificationError(
-                f"Failed to send webhook: {e}",
+                "Failed to send webhook",
                 failure_class="webhook_transport",
-            ) from e
-        except Exception as e:
+            ) from None
+        except Exception:
             raise TransientNotificationError(
-                f"Failed to send webhook: {e}",
+                "Failed to prepare webhook",
                 failure_class="webhook_unknown",
-            ) from e
+            ) from None
 
 
 class InAppChannel(NotificationChannel):
