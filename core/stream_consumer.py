@@ -34,14 +34,17 @@ import threading
 import uuid
 from typing import Any, Optional
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from core.redis_streams import (
+    STREAM_CLAIM_IDLE_MS,
     STREAM_EMBEDDINGS_BATCH,
     STREAM_EXTRACTION_BATCH,
     ack_message,
     publish_completion,
     read_stream,
+    refresh_stream_delivery,
 )
 from database.database import db_session_scope, worker_database_context
 from database.models import PIPELINE_RUN_RUNNING, PipelineRun
@@ -165,6 +168,8 @@ class StreamConsumer:
             self.consumer_name,
             count=1,
             block=self.block_ms,
+            recover_own=True,
+            return_on_timeout=True,
         )
         try:
             return next(gen)
@@ -180,6 +185,19 @@ class StreamConsumer:
                 e,
             )
             return None
+
+    async def _keep_delivery_active(self, msg_id: str) -> None:
+        """Keep slow extraction and embedding work from appearing abandoned."""
+        while True:
+            await asyncio.sleep(STREAM_CLAIM_IDLE_MS / 3000)
+            try:
+                owned = await asyncio.to_thread(
+                    refresh_stream_delivery, self.stream, self.group, self.consumer_name, msg_id,
+                )
+                if not owned:
+                    return
+            except RedisError:
+                self.logger.warning("Unable to refresh delivery %s on %s", msg_id, self.stream)
 
     async def _process_message(self, msg_id: str, msg: dict) -> bool:
         """Process a single message. Override in subclass for service-specific logic.
@@ -231,11 +249,16 @@ class StreamConsumer:
                 msg_id, msg = result
                 self.message_count += 1
 
-                with worker_database_context(
-                    user_id=msg.get("owner_id"),
-                    tenant_id=msg.get("tenant_id"),
-                ):
-                    success = await self._process_message(msg_id, msg)
+                heartbeat = asyncio.create_task(self._keep_delivery_active(msg_id))
+                try:
+                    with worker_database_context(
+                        user_id=msg.get("owner_id"),
+                        tenant_id=msg.get("tenant_id"),
+                    ):
+                        success = await self._process_message(msg_id, msg)
+                finally:
+                    heartbeat.cancel()
+                    await asyncio.gather(heartbeat, return_exceptions=True)
                 if not success:
                     self.error_count += 1
 

@@ -10,6 +10,17 @@ import redis
 logger = logging.getLogger(__name__)
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+STREAM_CLAIM_IDLE_MS = 60_000
+
+# A late heartbeat must never take a message back from another consumer.
+_REFRESH_DELIVERY = """
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if #pending ~= 1 or pending[1][2] ~= ARGV[2] then
+    return 0
+end
+local ids = redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')
+return #ids
+"""
 
 
 def _sanitize_log(value: object) -> str:
@@ -121,30 +132,32 @@ def enqueue_job(stream: str, payload: dict, *, concurrency_task_id: Optional[str
     return msg_id
 
 
-# pylint: disable=too-many-branches
-def _claim_stale_messages(stream: str, group: str, consumer: str, count: int = 10) -> list[tuple[str, dict]]:
-    """Claim pending messages from dead consumers that have been idle >= 60 seconds."""
+def refresh_stream_delivery(stream: str, group: str, consumer: str, msg_id: str) -> bool:
+    """Refresh an active delivery without incrementing its attempt counter."""
+    return bool(get_redis_client().eval(_REFRESH_DELIVERY, 1, stream, group, consumer, msg_id))
+
+
+def _claim_stale_messages(
+    stream: str, group: str, consumer: str, count: int = 10, *, recover_own: bool = False,
+) -> list[tuple[str, dict]]:
+    """Claim at most count idle deliveries, including abandoned work on serial consumers."""
     client = get_redis_client()
     claimed = []
 
     try:
-        pending_summary = client.xpending(stream, group)
-        # redis-py returns a dict in newer versions, an int in older ones
-        total_pending = pending_summary.get("pending", 0) if isinstance(pending_summary, dict) else 0
-
-        if total_pending == 0:
-            return claimed
-
-        # Fetch 2x target count to account for entries we'll skip in _is_claimable
+        # Filter on Redis so fresh low IDs cannot hide idle entries behind them.
         pending_details = client.xpending_range(
             stream, group,
             min="-", max="+",
-            count=min(total_pending, count * 2)
+            count=count if recover_own else count * 2,
+            idle=STREAM_CLAIM_IDLE_MS,
         )
 
         for p in pending_details:
-            if _is_claimable(p, consumer):
+            if _is_claimable(p, consumer, recover_own=recover_own):
                 claimed.extend(_try_xclaim(client, stream, group, consumer, p))
+                if len(claimed) >= count:
+                    break
 
     except Exception as e:
         logger.warning("Error claiming stale messages: %s", e)
@@ -152,9 +165,9 @@ def _claim_stale_messages(stream: str, group: str, consumer: str, count: int = 1
     return claimed
 
 
-def _is_claimable(p: dict, consumer: str) -> bool:
-    """Return True if the message is owned by another consumer and has been idle >= 60 seconds."""
-    return p.get("consumer") != consumer and p.get("time_since_delivered", 0) >= 60_000
+def _is_claimable(p: dict, consumer: str, *, recover_own: bool = False) -> bool:
+    """Only serial consumers can safely recover their own abandoned deliveries."""
+    return (recover_own or p.get("consumer") != consumer) and p.get("time_since_delivered", 0) >= STREAM_CLAIM_IDLE_MS
 
 
 def _try_xclaim(client, stream: str, group: str, consumer: str, p: dict) -> list[tuple]:
@@ -165,7 +178,7 @@ def _try_xclaim(client, stream: str, group: str, consumer: str, p: dict) -> list
     try:
         claimed_msgs = client.xclaim(
             stream, group, consumer,
-            min_idle_time=60_000,  # guards against racing another consumer
+            min_idle_time=STREAM_CLAIM_IDLE_MS,  # guards against racing another consumer
             message_ids=[msg_id]
         )
 
@@ -201,11 +214,11 @@ def _is_running(shutdown_event: Optional[threading.Event]) -> bool:
 
 
 def _yield_claimed_messages(
-    stream: str, group: str, consumer: str, count: int
+    stream: str, group: str, consumer: str, count: int, *, recover_own: bool = False,
 ) -> Generator[tuple[str, dict], None, None]:
     """Yield any stale pending messages claimable from dead consumers."""
     try:
-        for msg_id, msg in _claim_stale_messages(stream, group, consumer, count):
+        for msg_id, msg in _claim_stale_messages(stream, group, consumer, count, recover_own=recover_own):
             logger.info("🔄 Claimed stale message %s from %s", msg_id, stream)
             yield msg_id, _deserialize_message(msg)
     except Exception:
@@ -231,11 +244,13 @@ def _read_stream_loop(
     block: Optional[int],
     shutdown_event: Optional[threading.Event],
     read_pending: bool,
+    recover_own: bool = False,
+    return_on_timeout: bool = False,
 ) -> Generator[tuple[str, dict], None, None]:
     """Main loop for reading messages from a Redis stream."""
     while _is_running(shutdown_event):                              # +1
         if read_pending:                                            # +2 (+1 nest)
-            yield from _yield_claimed_messages(stream, group, consumer, count)
+            yield from _yield_claimed_messages(stream, group, consumer, count, recover_own=recover_own)
 
         try:
             logger.debug("⏳ Reading from stream %s (blocking for %sms)...", stream, block)
@@ -245,6 +260,8 @@ def _read_stream_loop(
 
             if not messages:                                        # +2 (+1 nest)
                 logger.debug("⏰ No messages from %s (timeout after %sms)", stream, block)
+                if return_on_timeout:
+                    return
                 if block is None:                                   # +3 (+2 nest)
                     time.sleep(0.1)  # prevent CPU spin in non-blocking mode
                 continue
@@ -254,9 +271,13 @@ def _read_stream_loop(
         except redis.ConnectionError:                              # +2 (+1 nest)
             logger.exception("❌ Connection error reading from %s", stream)
             time.sleep(1)
+            if return_on_timeout:
+                return
         except redis.TimeoutError:                                  # +2 (+1 nest)
             logger.exception("⚠️ Timeout reading from %s", stream)
             time.sleep(1)
+            if return_on_timeout:
+                return
         except Exception:                                           # +2 (+1 nest)
             logger.exception("❌ Fatal error reading from %s", stream)
             raise
@@ -269,7 +290,10 @@ def read_stream(
     count: int = 10,
     block: Optional[int] = 5000,  # Default 5s timeout for graceful shutdown
     shutdown_event: Optional[threading.Event] = None,
-    read_pending: bool = True
+    read_pending: bool = True,
+    *,
+    recover_own: bool = False,
+    return_on_timeout: bool = False,
 ) -> Generator[tuple[str, dict], None, None]:
     """Read messages from a Redis stream consumer group.
 
@@ -281,6 +305,8 @@ def read_stream(
         block: Milliseconds to block waiting for messages (default 5000)
         shutdown_event: Optional event to signal shutdown
         read_pending: If True, read pending messages first before new ones
+        recover_own: Only enable for a consumer processing one message at a time
+        return_on_timeout: Return control to the caller after one idle poll
 
     Yields:
         Tuples of (message_id, message_data)
@@ -297,7 +323,8 @@ def read_stream(
         logger.debug("ℹ️ Consumer group %s already exists for stream %s", group, stream)
 
     yield from _read_stream_loop(
-        client, stream, group, consumer, count, block, shutdown_event, read_pending
+        client, stream, group, consumer, count, block, shutdown_event, read_pending,
+        recover_own=recover_own, return_on_timeout=return_on_timeout,
     )
 
 
