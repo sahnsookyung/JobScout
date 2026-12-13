@@ -65,14 +65,19 @@ remain deployment checks.
 
 ## Verification
 
-The backend run passed 3,759 tests and 21 subtests with disposable PostgreSQL
+The outage-handling follow-up passed 3,829 backend tests and 21 subtests with disposable PostgreSQL
 16, pgvector, pgcrypto and Redis. Four schema checks used separate local databases
 in place of Testcontainers. Six Docker end-to-end tests were excluded because
 the daemon did not respond. Compose configuration checks passed, including a
 check that five Mailpit clients received no SMTP credentials.
 
-The frontend passed 675 tests, 22 Playwright checks on desktop and mobile,
-type checking and linting. The companion service passed 93 focused auth,
+The frontend passed 699 tests, 22 Playwright checks on desktop and mobile,
+type checking, linting and a Vite build. A real Redis and RQ smoke test with mocked
+Discord delivery queued one alert for 25 simultaneous identical incidents. A
+simulated 1,200-second Discord backoff left a scheduled job with a 2,100-second
+lifetime. No live webhook was used.
+
+In the earlier audit, the companion service passed 93 focused auth,
 tenancy, RLS and matching tests. Ruff passed on changed
 Python files. Gitleaks found no matches in the history scanned. The Grype database
 refresh ran out of local disk space, so dependency verification used the
@@ -81,6 +86,9 @@ lockfiles. Those checks reported no remaining entries. Container images and
 live providers were outside these checks.
 
 ## Deployment checklist
+
+Use the [scraper and provider outage guide](provider-outages.md) for API error handling,
+operator alerts and additional staging checks.
 
 1. Back up the database. Test the migration on a staging copy using the migration role.
    Run `uv run --frozen python -m database.bootstrap` and then repeat with `--check`.
