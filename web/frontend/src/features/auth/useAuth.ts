@@ -132,7 +132,7 @@ function createAuthState(
         user,
         token,
         tenants,
-        selected_tenant_id: tenants.length > 0 ? selectVerifiedTenant(tenants) : null,
+        selected_tenant_id: selectVerifiedTenant(tenants),
         expires_at: expiryCandidates.length > 0 ? Math.min(...expiryCandidates) : null,
         is_ready: isReady,
         restore_error: null,
@@ -204,7 +204,8 @@ function persistAuthState(next: AuthState): void {
 
 function applyAuthState(next: AuthState): void {
     const previous = getAuthState();
-    const identityChanged = previous.user?.id !== next.user?.id;
+    const identityChanged = (previous.user?.id ?? previous.user?.email)
+        !== (next.user?.id ?? next.user?.email);
     const tenantChanged = previous.selected_tenant_id !== next.selected_tenant_id;
     if (identityChanged) {
         clearOwnerClientState(previous.user?.id);
@@ -367,7 +368,9 @@ async function refreshAuthSession(): Promise<void> {
                         session_expires_at: response.data.user.session_expires_at,
                     },
                     accessToken,
-                    currentAuth.expires_at
+                    null,
+                    true,
+                    response.data.tenants ?? []
                 )
             );
         } catch (error) {
@@ -402,9 +405,15 @@ function scheduleTokenRefresh(delayOverrideMs?: number): void {
         return;
     }
 
-    const refreshDelay =
-        delayOverrideMs ??
-        Math.max(0, currentAuth.expires_at - Date.now() - TOKEN_REFRESH_SKEW_MS);
+    // A short-lived replacement or a hard session deadline may already be inside
+    // the refresh window. Never spin on immediate requests until the deadline.
+    const remainingMs = currentAuth.expires_at - Date.now();
+    if (remainingMs <= 0) return;
+    const refreshDelay = delayOverrideMs ?? (
+        remainingMs > TOKEN_REFRESH_SKEW_MS
+            ? remainingMs - TOKEN_REFRESH_SKEW_MS
+            : Math.min(REFRESH_RETRY_DELAY_MS, remainingMs)
+    );
     refreshTimer = setTimeout(() => {
         void refreshAuthSession();
     }, refreshDelay);

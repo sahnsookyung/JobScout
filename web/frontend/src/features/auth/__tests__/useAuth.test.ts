@@ -688,6 +688,31 @@ describe('useAuth', () => {
             vi.useRealTimers();
         });
 
+        it('clears the previously verified workspace when the next account has none', () => {
+            const { result } = renderHook(() => useAuth());
+            const tenantId = '00000000-0000-4000-8000-000000000201';
+            act(() => result.current.login({ id: 'a', email: 'a@example.com', name: 'A' }, [
+                { id: tenantId, name: 'A', role: 'member', is_default: true },
+            ]));
+            expect(localStorage.getItem('jobscout_tenant_id')).toBe(tenantId);
+            act(() => result.current.login({ id: 'b', email: 'b@example.com', name: 'B' }, []));
+            expect(result.current.selectedTenantId).toBeNull();
+            expect(localStorage.getItem('jobscout_tenant_id')).toBeNull();
+        });
+
+        it('uses the replacement token expiry and schedules just one refresh', async () => {
+            seedRefreshableSession();
+            const exp = Math.floor(Date.now() / 1000) + 3_600;
+            vi.mocked(cloudAuthApi.refreshSession).mockResolvedValue(refreshResponse(makeJwt({ exp })));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            await advanceRefreshWindow();
+            expect(result.current.expiresAt).toBe(exp * 1000);
+            await act(async () => { await vi.advanceTimersByTimeAsync(70_000); });
+            expect(cloudAuthApi.refreshSession).toHaveBeenCalledTimes(1);
+            expect(result.current.user).not.toBeNull();
+        });
+
         it('bootstraps the current user from a stored valid token', async () => {
             storeAuthSession({
                 user: { email: 'stale@example.com', name: 'Stale User' },
