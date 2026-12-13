@@ -1320,32 +1320,28 @@ class TestToggleHidden:
 
     def test_unhidden_to_hidden(self, service, mock_db):
         mock_match = Mock(id="m-1", is_hidden=False)
-        with patch("database.repositories.match.MatchRepository") as Repo:
-            repo = Mock()
-            repo.get_match_by_id.return_value = mock_match
-            Repo.return_value = repo
-            result = service.toggle_hidden("m-1")
+        with patch.object(service, "_get_match_for_owner", return_value=mock_match) as lookup, \
+             patch.object(service, "_selection_tier_for_current_owner_run", return_value="primary"):
+            result = service.toggle_hidden("m-1", owner_id="owner-1")
+        lookup.assert_called_once_with("m-1", owner_id="owner-1", tenant_id=None, for_update=True)
         assert result is True
         assert mock_match.is_hidden is True
         mock_db.commit.assert_called_once()
 
     def test_hidden_to_unhidden(self, service, mock_db):
         mock_match = Mock(id="m-1", is_hidden=True)
-        with patch("database.repositories.match.MatchRepository") as Repo:
-            repo = Mock()
-            repo.get_match_by_id.return_value = mock_match
-            Repo.return_value = repo
-            result = service.toggle_hidden("m-1")
+        with patch.object(service, "_get_match_for_owner", return_value=mock_match), \
+             patch.object(service, "_selection_tier_for_current_owner_run", return_value="primary"):
+            result = service.toggle_hidden("m-1", owner_id="owner-1")
         assert result is False
 
     def test_not_found_raises(self, service, mock_db):
         from web.backend.exceptions import MatchNotFoundException
-        with patch("database.repositories.match.MatchRepository") as Repo:
-            repo = Mock()
-            repo.get_match_by_id.return_value = None
-            Repo.return_value = repo
-            with pytest.raises(MatchNotFoundException):
-                service.toggle_hidden("nonexistent")
+        query = _wire_query(mock_db, [])
+        query.with_for_update.return_value = query
+        query.one_or_none.return_value = None
+        with pytest.raises(MatchNotFoundException):
+            service.toggle_hidden("nonexistent", owner_id="owner-1")
 
 
 # ---------------------------------------------------------------------------
@@ -1817,22 +1813,22 @@ class TestCoverageFocusedHelpers:
             id="match-1",
             job_post_id="job-1",
             job_post=SimpleNamespace(tenant_id="tenant-a"),
+            resume_fingerprint="fp",
             is_hidden=False,
         )
-        with patch("database.repositories.match.MatchRepository") as repo_cls:
-            repo_cls.return_value.get_match_by_id_for_owner.return_value = match
-            with pytest.raises(Exception, match="not found"):
-                real_service.toggle_hidden(
-                    "match-1",
-                    owner_id="owner-1",
-                    tenant_id="tenant-b",
-                )
-
-        with patch("database.repositories.match.MatchRepository") as repo_cls:
-            repo_cls.return_value.get_match_by_id_for_owner.return_value = match
+        query = _wire_query(mock_db, [])
+        query.with_for_update.return_value = query
+        query.one_or_none.return_value = None
+        with pytest.raises(Exception, match="not found"):
+            real_service.toggle_hidden("match-1", owner_id="owner-1", tenant_id="tenant-b")
+        with patch.object(real_service, "_get_match_for_owner", return_value=match):
             real_service._selection_tier_for_current_owner_run = Mock(return_value="excluded")
             with pytest.raises(Exception, match="Excluded matches"):
-                real_service.toggle_hidden("match-1", owner_id="owner-1")
+                real_service.toggle_hidden("match-1", owner_id="owner-1", tenant_id="tenant-a")
+            real_service._selection_tier_for_current_owner_run.assert_called_once_with(
+                "match-1", owner_id="owner-1", tenant_id="tenant-a", resume_fingerprint="fp",
+            )
+        mock_db.commit.assert_not_called()
 
     def test_optional_attr_latest_eval_marker_and_job_detail_helpers(self, real_service, mock_db):
         assert real_service._optional_int_attr(SimpleNamespace(value=True), "value") is None

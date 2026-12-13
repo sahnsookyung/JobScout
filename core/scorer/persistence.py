@@ -9,9 +9,10 @@ Supports both ScoredJobMatch ORM objects and MatchResultDTO data transfer object
 
 import logging
 
-from sqlalchemy import and_, select, delete, func, or_
+from sqlalchemy import select, delete, func
 
 from database.models import JobMatch, JobMatchRequirement, JobPost, SYSTEM_OWNER_ID
+from database.repositories.match import match_visibility_clause
 from core.scorer.models import ScoredJobMatch
 from core.matcher.dto import MatchResultDTO
 from core.utils import _to_native_types
@@ -19,16 +20,6 @@ from core.utils import _to_native_types
 logger = logging.getLogger(__name__)
 
 ScoredMatch = ScoredJobMatch | MatchResultDTO
-
-def _tenant_match_scope(tenant_id):
-    global_match = and_(
-        JobMatch.tenant_id.is_(None),
-        JobPost.tenant_id.is_(None),
-    )
-    if tenant_id is None:
-        return global_match
-    return or_(JobMatch.tenant_id == tenant_id, global_match)
-
 
 def _to_float(value):
     """Convert value to native Python float for database compatibility."""
@@ -216,7 +207,7 @@ def _find_existing_match(
             JobMatch.owner_id == owner_id,
             JobMatch.job_post_id == job_id,
             JobMatch.resume_fingerprint == resume_fingerprint,
-            _tenant_match_scope(tenant_id),
+            match_visibility_clause(tenant_id),
         )
     )
     existing = repo.db.execute(existing_stmt).scalar_one_or_none()
@@ -240,7 +231,7 @@ def _resolve_hidden_state(
             JobMatch.owner_id == owner_id,
             JobMatch.job_post_id == job_id,
             JobMatch.is_hidden.is_(True),
-            _tenant_match_scope(tenant_id),
+            match_visibility_clause(tenant_id),
         )
         .limit(1)
     )

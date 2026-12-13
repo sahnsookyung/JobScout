@@ -8,7 +8,8 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from core.ranking import RankingContext, RankingMode, rank_matches as _default_rank_matches
-from database.models import JobMatch, JobPost, MatchSelectionItem
+from database.models import JobMatch, JobPost, MatchSelectionItem, MatchSelectionRun
+from database.repositories.match import match_visibility_clause
 from sqlalchemy import and_, func, or_, select
 from web.backend.models.responses import MatchSummary
 from web.backend.services.cursors import MatchCursorCodec
@@ -251,6 +252,7 @@ class MatchListReadService:
             top_k=filter_top_k,
             ranking_config=ranking_config,
         )
+        filters.append(MatchSelectionRun.owner_id == owner_id)
         total = int(
             self.service.db.execute(
                 select(func.count(MatchSelectionItem.id)).join(
@@ -259,6 +261,9 @@ class MatchListReadService:
                 ).join(
                     JobPost,
                     JobPost.id == JobMatch.job_post_id,
+                ).join(
+                    MatchSelectionRun,
+                    MatchSelectionRun.id == MatchSelectionItem.selection_run_id,
                 ).where(*filters)
             ).scalar_one() or 0
         )
@@ -305,6 +310,7 @@ class MatchListReadService:
             )
             .join(JobMatch, JobMatch.id == MatchSelectionItem.job_match_id)
             .join(JobPost, JobPost.id == JobMatch.job_post_id)
+            .join(MatchSelectionRun, MatchSelectionRun.id == MatchSelectionItem.selection_run_id)
             .where(*page_filters)
             .order_by(MatchSelectionItem.rank_position.asc(), MatchSelectionItem.id.asc())
             .limit(effective_limit + 1)
@@ -408,7 +414,13 @@ class MatchListReadService:
         top_k: Optional[int],
         ranking_config: Any,
     ) -> list[Any]:
-        filters: list[Any] = [MatchSelectionItem.selection_run_id == selection_run_id]
+        filters: list[Any] = [
+            MatchSelectionItem.selection_run_id == selection_run_id,
+            MatchSelectionRun.tenant_id == tenant_id,
+            JobMatch.owner_id == MatchSelectionRun.owner_id,
+            JobMatch.resume_fingerprint == MatchSelectionRun.resume_fingerprint,
+            match_visibility_clause(tenant_id),
+        ]
         if tier == "primary":
             filters.append(MatchSelectionItem.selection_tier == "primary")
             if status != "all":
@@ -435,8 +447,6 @@ class MatchListReadService:
             filters.append(MatchSelectionItem.fit_score_at_selection >= min_fit)
         if remote_only:
             filters.append(JobPost.is_remote.is_(True))
-        if tenant_id is not None:
-            filters.append(JobPost.tenant_id == tenant_id)
         if top_k is not None:
             filters.append(
                 MatchSelectionItem.rank_position <= ranking_config.effective_top_k(top_k)

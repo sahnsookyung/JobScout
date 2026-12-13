@@ -2,6 +2,7 @@ import logging
 from typing import List, Optional, Any
 from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from core.embedding_contract import current_embedding_space
 from database.models import (
@@ -16,16 +17,24 @@ from database.repositories.embedding_contract import job_embeddings_ready_clause
 logger = logging.getLogger(__name__)
 _TENANT_ID_UNSET = object()
 
-def _tenant_match_scope(tenant_id: Any, *, include_global_matches: bool = True):
-    global_match = and_(
-        JobMatch.tenant_id.is_(None),
-        JobPost.tenant_id.is_(None),
-    )
+def match_visibility_clause(tenant_id: Any) -> ColumnElement[bool]:
+    """Scope a joined match and job. Callers must also filter the match owner."""
+    global_match = and_(JobMatch.tenant_id.is_(None), JobPost.tenant_id.is_(None))
     if tenant_id is None:
         return global_match
-    if not include_global_matches:
-        return JobMatch.tenant_id == tenant_id
-    return or_(JobMatch.tenant_id == tenant_id, global_match)
+    return or_(
+        global_match,
+        and_(
+            JobMatch.tenant_id == tenant_id,
+            or_(JobPost.tenant_id == tenant_id, JobPost.tenant_id.is_(None)),
+        ),
+    )
+
+
+def _tenant_match_scope(tenant_id: Any, *, include_global_matches: bool = True) -> ColumnElement[bool]:
+    if include_global_matches or tenant_id is None:
+        return match_visibility_clause(tenant_id)
+    return and_(JobMatch.tenant_id == tenant_id, JobPost.tenant_id == tenant_id)
 
 
 class MatchRepository(BaseRepository):

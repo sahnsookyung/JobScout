@@ -33,6 +33,7 @@ from database.models import (
     MatchSelectionRun,
     StructuredResume,
 )
+from database.repositories.match import match_visibility_clause
 from database.uow import job_uow
 from sqlalchemy.orm import joinedload
 from ..models.responses import (
@@ -620,17 +621,21 @@ class MatchService:
         match_id: str,
         owner_id: Optional[Any] = None,
         tenant_id: Optional[Any] = None,
+        *,
+        for_update: bool = False,
     ) -> JobMatch:
-        query = self.db.query(JobMatch)
-        if owner_id is not None:
-            query = query.join(
-                StructuredResume,
-                StructuredResume.resume_fingerprint == JobMatch.resume_fingerprint,
-            ).filter(StructuredResume.owner_id == owner_id)
-        if tenant_id is not None:
-            query = query.join(JobPost, JobPost.id == JobMatch.job_post_id).filter(
-                JobPost.tenant_id == tenant_id
+        query = (
+            self.db.query(JobMatch)
+            .join(StructuredResume, StructuredResume.resume_fingerprint == JobMatch.resume_fingerprint)
+            .join(JobPost, JobPost.id == JobMatch.job_post_id)
+            .filter(
+                JobMatch.owner_id == owner_id,
+                StructuredResume.owner_id == owner_id,
+                match_visibility_clause(tenant_id),
             )
+        )
+        if for_update:
+            query = query.with_for_update(of=JobMatch)
 
         match = query.filter(JobMatch.id == match_id).one_or_none()
         if not match:
@@ -707,25 +712,15 @@ class MatchService:
         Raises:
             MatchNotFoundException: If match is not found.
         """
-        from database.repositories.match import MatchRepository
-        
-        repo = MatchRepository(self.db)
-        match = (
-            repo.get_match_by_id_for_owner(match_id, owner_id)
-            if owner_id is not None
-            else repo.get_match_by_id(match_id)
+        match = self._get_match_for_owner(
+            match_id, owner_id=owner_id, tenant_id=tenant_id, for_update=True,
         )
-
-        if not match:
-            raise MatchNotFoundException(f"Match {match_id} not found")
-        if tenant_id is not None:
-            job = getattr(match, "job_post", None) or self.db.query(JobPost).get(match.job_post_id)
-            if job is None or str(getattr(job, "tenant_id", "")) != str(tenant_id):
-                raise MatchNotFoundException(f"Match {match_id} not found")
 
         if owner_id is not None and self._selection_tier_for_current_owner_run(
             match_id,
             owner_id=owner_id,
+            tenant_id=tenant_id,
+            resume_fingerprint=match.resume_fingerprint,
         ) == "excluded":
             raise InvalidMatchOperationException(
                 "Excluded matches are browse-only and cannot be hidden."
@@ -743,6 +738,8 @@ class MatchService:
         match_id: str,
         *,
         owner_id: Any,
+        tenant_id: Optional[Any],
+        resume_fingerprint: str,
     ) -> Optional[str]:
         item = (
             self.db.query(MatchSelectionItem)
@@ -753,6 +750,8 @@ class MatchService:
             .filter(
                 MatchSelectionItem.job_match_id == match_id,
                 MatchSelectionRun.owner_id == owner_id,
+                MatchSelectionRun.tenant_id == tenant_id,
+                MatchSelectionRun.resume_fingerprint == resume_fingerprint,
                 MatchSelectionRun.lifecycle_status == "committed",
                 MatchSelectionRun.is_current.is_(True),
             )

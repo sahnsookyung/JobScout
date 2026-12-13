@@ -271,16 +271,16 @@ class ResumeVariantService:
         match = MatchRepository(self.db).get_match_by_id_for_owner(match_id, owner_id)
         if match is None:
             raise ResumeVariantNotFound("Match not found.")
-        if require_active and match.status != "active":
-            raise ResumeVariantConflict("Resume variants can only be generated for active matches.")
-
+        match_tenant = getattr(match, "tenant_id", None)
+        if match_tenant is not None and str(match_tenant) != str(tenant_id):
+            raise ResumeVariantNotFound("Match not found.")
         job = self.db.get(JobPost, match.job_post_id)
         if job is None:
             raise ResumeVariantNotFound("Job not found.")
-        if tenant_id is not None and str(job.tenant_id) != str(tenant_id):
+        if job.tenant_id is not None and str(job.tenant_id) != str(match_tenant):
             raise ResumeVariantNotFound("Match not found.")
-        if tenant_id is None and job.tenant_id is not None:
-            raise ResumeVariantNotFound("Match not found.")
+        if require_active and match.status != "active":
+            raise ResumeVariantConflict("Resume variants can only be generated for active matches.")
 
         resume = self.db.execute(
             select(StructuredResume).where(

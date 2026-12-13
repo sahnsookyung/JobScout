@@ -668,7 +668,7 @@ def test_load_sources_rejects_missing_inactive_or_unowned_sources(monkeypatch) -
 
     monkeypatch.setattr("core.resume_variants.service.MatchRepository", _InactiveMatchRepo)
     with pytest.raises(ResumeVariantConflict):
-        ResumeVariantService(_FakeDb())._load_sources(
+        ResumeVariantService(_FakeDb(job=SimpleNamespace(tenant_id=None)))._load_sources(
             match_id=match_id, owner_id=owner_id, tenant_id=None
         )
 
@@ -771,6 +771,7 @@ def test_list_for_match_allows_stale_match_history(monkeypatch) -> None:
     tenant_id = uuid4()
     match = SimpleNamespace(
         id=match_id,
+        tenant_id=tenant_id,
         job_post_id=uuid4(),
         resume_fingerprint="resume-fp",
         status="stale",
@@ -798,3 +799,7 @@ def test_list_for_match_allows_stale_match_history(monkeypatch) -> None:
         tenant_id=tenant_id,
     ) == ["variant"]
     assert repo.calls[0]["match_id"] == match_id
+    match.tenant_id = uuid4()
+    with pytest.raises(ResumeVariantNotFound):
+        service.list_for_match(match_id=match_id, owner_id=owner_id, tenant_id=tenant_id)
+    assert len(repo.calls) == 1

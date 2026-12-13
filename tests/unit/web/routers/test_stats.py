@@ -59,6 +59,10 @@ class _FakeJobStatsQuery:
     def __init__(self, row):
         self._row = row
 
+    def filter(self, clause: object) -> "_FakeJobStatsQuery":
+        assert "job_post.tenant_id IS NULL" in str(clause)
+        return self
+
     def one(self):
         return self._row
 

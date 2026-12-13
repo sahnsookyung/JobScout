@@ -3,17 +3,35 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import joinedload
+from sqlalchemy import Select, func, select, update
+from sqlalchemy.orm import contains_eager
 
 from core.match_selection.contracts import (
     MatchSelectionItemSnapshot,
     MatchSelectionPolicySnapshot,
 )
-from database.models import JobMatch, MatchSelectionItem, MatchSelectionRun
+from database.models import JobMatch, JobPost, MatchSelectionItem, MatchSelectionRun
 from database.repositories.base import BaseRepository
+from database.repositories.match import match_visibility_clause
 
 _TENANT_ID_UNSET = object()
+
+
+def _visible_selection_items(selection_run_id: Any, *columns: Any) -> Select:
+    """Require the same identity and catalog for items and aggregate counts."""
+    return (
+        select(*columns)
+        .select_from(MatchSelectionItem)
+        .join(MatchSelectionItem.selection_run)
+        .join(MatchSelectionItem.job_match)
+        .join(JobMatch.job_post)
+        .where(
+            MatchSelectionItem.selection_run_id == selection_run_id,
+            JobMatch.owner_id == MatchSelectionRun.owner_id,
+            JobMatch.resume_fingerprint == MatchSelectionRun.resume_fingerprint,
+            match_visibility_clause(MatchSelectionRun.tenant_id),
+        )
+    )
 
 
 class MatchSelectionRepository(BaseRepository):
@@ -95,23 +113,17 @@ class MatchSelectionRepository(BaseRepository):
         context. `tier=None` is a legacy alias for 'all' kept for tests.
         """
         stmt = (
-            select(MatchSelectionItem)
-            .where(MatchSelectionItem.selection_run_id == selection_run_id)
+            _visible_selection_items(selection_run_id, MatchSelectionItem)
             .options(
-                joinedload(MatchSelectionItem.job_match).joinedload(JobMatch.job_post)
+                contains_eager(MatchSelectionItem.job_match).contains_eager(JobMatch.job_post)
+                .defer(JobPost.summary_embedding)
             )
             .order_by(MatchSelectionItem.rank_position.asc())
         )
         if tier == "primary":
             stmt = stmt.where(MatchSelectionItem.selection_tier == "primary")
         if tenant_id is not _TENANT_ID_UNSET:
-            stmt = (
-                stmt.join(
-                    MatchSelectionRun,
-                    MatchSelectionRun.id == MatchSelectionItem.selection_run_id,
-                )
-                .where(MatchSelectionRun.tenant_id == tenant_id)
-            )
+            stmt = stmt.where(MatchSelectionRun.tenant_id == tenant_id)
         return list(self.db.execute(stmt).scalars().all())
 
     def count_items_for_run_by_tier(
@@ -119,11 +131,8 @@ class MatchSelectionRepository(BaseRepository):
         selection_run_id: Any,
     ) -> dict[str, int]:
         """Return {'primary': N, 'excluded': M} for the run."""
-        from sqlalchemy import func
-
         stmt = (
-            select(MatchSelectionItem.selection_tier, func.count())
-            .where(MatchSelectionItem.selection_run_id == selection_run_id)
+            _visible_selection_items(selection_run_id, MatchSelectionItem.selection_tier, func.count())
             .group_by(MatchSelectionItem.selection_tier)
         )
         return {row[0]: int(row[1]) for row in self.db.execute(stmt).all()}
@@ -133,14 +142,9 @@ class MatchSelectionRepository(BaseRepository):
         selection_run_id: Any,
     ) -> dict[str, int]:
         """Return {'below_min_fit': N, 'beyond_top_k': M, ...} for excluded items."""
-        from sqlalchemy import func
-
         stmt = (
-            select(MatchSelectionItem.excluded_reason, func.count())
-            .where(
-                MatchSelectionItem.selection_run_id == selection_run_id,
-                MatchSelectionItem.selection_tier == "excluded",
-            )
+            _visible_selection_items(selection_run_id, MatchSelectionItem.excluded_reason, func.count())
+            .where(MatchSelectionItem.selection_tier == "excluded")
             .group_by(MatchSelectionItem.excluded_reason)
         )
         return {

@@ -4,16 +4,18 @@ Stats aggregation use cases for dashboard and match summary payloads.
 
 import logging
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Any, Callable, Optional
 
 from sqlalchemy import and_, func, or_
+from sqlalchemy.orm import Query
 
 from core.match_selection import resolve_canonical_resume_selection
 from core.metrics import (
     set_description_recovery_oldest_missing_age_seconds,
     set_job_inventory_metrics,
 )
-from database.models import JobMatch, JobPost, MatchSelectionItem
+from database.models import JobMatch, JobPost, MatchSelectionItem, MatchSelectionRun
+from database.repositories.match import match_visibility_clause
 from database.uow import job_uow
 from web.backend.models.responses import StatsResponse
 from web.backend.services.policy_service import get_policy_service
@@ -382,9 +384,7 @@ def _job_processing_stats(repo, tenant_id=None) -> dict[str, int]:
         .filter(active_job, missing_description)
         .label("oldest_missing_description_first_seen_at"),
     )
-    if tenant_id is not None:
-        query = query.filter(JobPost.tenant_id == tenant_id)
-    row = query.one()
+    row = query.filter(JobPost.tenant_id == tenant_id).one()
     oldest_missing = getattr(row, "oldest_missing_description_first_seen_at", None)
     oldest_age_seconds = 0
     if oldest_missing is not None:
@@ -441,6 +441,20 @@ def _job_processing_stats(repo, tenant_id=None) -> dict[str, int]:
     return stats
 
 
+def _scope_selection_stats(query: Query, tenant_id: Optional[Any]) -> Query:
+    """Keep aggregate and preference queries aligned with selection item visibility."""
+    return (
+        query.join(JobPost, JobPost.id == JobMatch.job_post_id)
+        .join(MatchSelectionRun, MatchSelectionRun.id == MatchSelectionItem.selection_run_id)
+        .filter(
+            MatchSelectionRun.tenant_id == tenant_id,
+            JobMatch.owner_id == MatchSelectionRun.owner_id,
+            JobMatch.resume_fingerprint == MatchSelectionRun.resume_fingerprint,
+            match_visibility_clause(tenant_id),
+        )
+    )
+
+
 def _count_items_for_run_by_tier(
     repo,
     selection_run_id,
@@ -452,11 +466,7 @@ def _count_items_for_run_by_tier(
         .join(JobMatch, JobMatch.id == MatchSelectionItem.job_match_id)
         .filter(MatchSelectionItem.selection_run_id == selection_run_id)
     )
-    if tenant_id is not None:
-        query = query.join(JobPost, JobPost.id == JobMatch.job_post_id).filter(
-            JobPost.tenant_id == tenant_id
-        )
-    query = query.group_by(MatchSelectionItem.selection_tier)
+    query = _scope_selection_stats(query, tenant_id).group_by(MatchSelectionItem.selection_tier)
     return {
         (tier or "primary"): int(count or 0)
         for tier, count in query.all()
@@ -477,11 +487,7 @@ def _count_excluded_items_by_reason(
             MatchSelectionItem.selection_tier == "excluded",
         )
     )
-    if tenant_id is not None:
-        query = query.join(JobPost, JobPost.id == JobMatch.job_post_id).filter(
-            JobPost.tenant_id == tenant_id
-        )
-    query = query.group_by(MatchSelectionItem.excluded_reason)
+    query = _scope_selection_stats(query, tenant_id).group_by(MatchSelectionItem.excluded_reason)
     return {
         (reason or "unknown"): int(count or 0)
         for reason, count in query.all()
@@ -496,12 +502,8 @@ def _preference_status_for_selection_run(repo, selection_run_id, *, tenant_id) -
             MatchSelectionItem.selection_run_id == selection_run_id,
             JobMatch.ranking_snapshot.isnot(None),
         )
-        .limit(50)
     )
-    if tenant_id is not None:
-        query = query.join(JobPost, JobPost.id == JobMatch.job_post_id).filter(
-            JobPost.tenant_id == tenant_id
-        )
+    query = _scope_selection_stats(query, tenant_id).limit(50)
     for (ranking_snapshot,) in query.all():
         if not isinstance(ranking_snapshot, dict):
             continue
@@ -561,11 +563,7 @@ def _selection_run_item_stats(
         .join(JobMatch, JobMatch.id == MatchSelectionItem.job_match_id)
         .filter(MatchSelectionItem.selection_run_id == selection_run_id)
     )
-    if tenant_id is not None:
-        query = query.join(JobPost, JobPost.id == JobMatch.job_post_id).filter(
-            JobPost.tenant_id == tenant_id
-        )
-    row = query.one()
+    row = _scope_selection_stats(query, tenant_id).one()
     visible_qualifying_count = int(getattr(row, "visible_qualifying_count") or 0)
     active_matches = visible_qualifying_count
     if top_k is not None:
