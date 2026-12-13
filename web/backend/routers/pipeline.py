@@ -784,8 +784,8 @@ def fetch_seed_source_endpoint(
     },
 )
 def process_imported_jobs_endpoint(
+    user: Annotated[object, Depends(require_platform_admin)],
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
-    user: Annotated[None, Depends(require_platform_admin)] = None,
 ):
     """Trigger extraction and embedding for already imported jobs."""
     try:
@@ -2209,8 +2209,8 @@ def get_pipeline_status(
 
 @router.get("/active", response_model=Optional[PipelineStatusResponse])
 def get_active_pipeline_task(
+    user: Annotated[object, Depends(get_current_user)],
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
-    user: Annotated[None, Depends(get_current_user)] = None,
 ) -> Optional[PipelineStatusResponse]:
     """
     Get the currently running pipeline task, if any.
@@ -2249,8 +2249,8 @@ def _get_active_task(user: object, *, tenant_id: Optional[object] = None) -> Opt
     }
 )
 def stop_matching_pipeline(
+    user: Annotated[object, Depends(get_current_user)],
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
-    user: Annotated[None, Depends(get_current_user)] = None,
 ) -> PipelineTaskResponse | JSONResponse:
     """
     Stop the currently running pipeline task.
@@ -2609,8 +2609,8 @@ async def _stream_local_task_sse(
 )
 async def pipeline_events(
     task_id: str,
+    user: Annotated[object, Depends(get_current_user)],
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
-    user: Annotated[None, Depends(get_current_user)] = None,
 ) -> StreamingResponse:
     """
     Server-Sent Events endpoint for real-time pipeline status updates.
@@ -2689,8 +2689,8 @@ async def pipeline_events(
 )
 def get_resume_status(
     task_id: str,
+    user: Annotated[object, Depends(get_current_user)],
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
-    user: Annotated[None, Depends(get_current_user)] = None,
 ):
     """
     Poll the status of a background resume processing task.

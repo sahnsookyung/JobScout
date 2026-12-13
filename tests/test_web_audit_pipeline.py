@@ -12,6 +12,49 @@ from web.backend.dependencies import get_current_user, get_tenant_context
 from web.backend.routers import pipeline
 
 
+@pytest.mark.parametrize("method,path", [
+    ("GET", "active"),
+    ("POST", "stop"),
+    ("POST", "process-jobs"),
+    ("GET", "events/task"),
+    ("GET", "resume-status/task"),
+])
+def test_pipeline_authenticates_before_resolving_tenant(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: str,
+) -> None:
+    monkeypatch.setenv("AUTH_MODE", "cloud-jwt")
+    app = FastAPI()
+    app.include_router(pipeline.router)
+
+    def require_session() -> None:
+        raise HTTPException(status_code=401, detail="Session required")
+
+    app.dependency_overrides[get_current_user] = require_session
+    with TestClient(app) as client:
+        response = client.request(method, f"/api/pipeline/{path}", headers={"X-Tenant-Id": str(uuid4())})
+    assert response.status_code == 401
+
+
+def test_active_pipeline_resolves_membership_set_during_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "cloud-jwt")
+    app = FastAPI()
+    app.include_router(pipeline.router)
+    user = SimpleNamespace(id=uuid4())
+    tenant = uuid4()
+
+    def authenticate(request: Request) -> SimpleNamespace:
+        if request.headers.get("X-Tenant-Id") != str(tenant):
+            raise HTTPException(status_code=403, detail="No membership")
+        request.state.tenant_id = tenant
+        return user
+
+    app.dependency_overrides[get_current_user] = authenticate
+    with TestClient(app) as client, patch.object(pipeline, "_get_active_task", return_value=None) as active:
+        assert client.get("/api/pipeline/active", headers={"X-Tenant-Id": str(tenant)}).status_code == 200
+        assert client.get("/api/pipeline/active", headers={"X-Tenant-Id": str(uuid4())}).status_code == 403
+        active.assert_called_once_with(user, tenant_id=tenant)
+
+
 @pytest.mark.parametrize("mode,environment", [("google", "test"), ("dev-bypass", "production")])
 def test_header_requires_trusted_tenant_outside_local_bypass(
     monkeypatch: pytest.MonkeyPatch, mode: str, environment: str,
