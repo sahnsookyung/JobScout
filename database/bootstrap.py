@@ -36,7 +36,7 @@ CREATE_SCHEMA_MIGRATIONS_SQL = """
     )
 """
 SELECT_SCHEMA_MIGRATIONS_SQL = "SELECT version, checksum FROM schema_migrations ORDER BY version"
-DELETE_SCHEMA_MIGRATIONS_SQL = "DELETE FROM schema_migrations"
+DELETE_SCHEMA_MIGRATIONS_SQL = "DELETE FROM schema_migrations WHERE version = :version"
 INSERT_SCHEMA_MIGRATIONS_SQL = """
     INSERT INTO schema_migrations (version, checksum)
     VALUES (:version, :checksum)
@@ -259,22 +259,25 @@ def _upgrade_legacy_schema_to_current(conn: Connection) -> None:
             """
         )
     )
-    _apply_current_additive_schema_upgrades(conn)
-
-
-def _apply_current_additive_schema_upgrades(conn: Connection) -> None:
-    """Apply the first immutable migration through the legacy bridge."""
-    migration = NUMBERED_MIGRATIONS_DIR / "100_current_additive_schema.sql"
-    _run_sql_migration(conn, migration)
 
 
 def _adopt_legacy_schema_if_current(conn: Connection, applied: dict[str, str]) -> bool:
     if not _can_adopt_legacy_migration_history(applied):
         return False
 
+    # Only retire history predating the immutable chain. A missing ORM stamp
+    # must never let us replace a newer release's migration history.
+    numbered = {path.name for path in _numbered_migration_paths()}
+    legacy = sorted(set(applied) - numbered)
+    if numbered and any(version[:3] >= min(numbered)[:3] for version in legacy):
+        raise DatabaseSchemaError("Database contains unknown numbered migrations.")
+
     _upgrade_legacy_schema_to_current(conn)
+    _apply_pending_numbered_migrations(conn, applied)
     _verify_bootstrapped_schema(conn)
-    _stamp_current_schema(conn, reset=True, include_numbered=True)
+    if legacy:
+        conn.execute(text(DELETE_SCHEMA_MIGRATIONS_SQL), [{"version": v} for v in legacy])
+    _stamp_current_schema(conn)
     return True
 
 
@@ -370,11 +373,8 @@ def _seed_dev_bypass_user(conn: Connection) -> None:
 def _stamp_current_schema(
     conn: Connection,
     *,
-    reset: bool = False,
     include_numbered: bool = False,
 ) -> None:
-    if reset:
-        conn.execute(text(DELETE_SCHEMA_MIGRATIONS_SQL))
     _record_migration(
         conn,
         version=CURRENT_SCHEMA_VERSION,
