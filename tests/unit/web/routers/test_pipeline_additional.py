@@ -235,7 +235,8 @@ class TestMatchingTaskHelpers:
         assert exc_info.value.status_code == 500
         mock_clear_cancel.assert_called_once_with("match-task-1")
         mock_set_state.assert_called_once()
-        redis.delete.assert_called_once()
+        redis.eval.assert_called_once()
+        assert redis.eval.call_args.args[2:] == ("pipeline:active_task_id:owner-1", "match-task-1")
 
     def test_enqueue_matching_for_ready_resume_reuses_active_task(self):
         from web.backend.routers.pipeline import _enqueue_matching_for_ready_resume
@@ -607,7 +608,9 @@ class TestPipelineCoveragePushHelpers:
             trigger="manual",
         )
         pipeline._clear_latest_matching_task_marker(redis, "owner-1", "task-1")
-        redis.delete.assert_called()
+        redis.eval.assert_called_once_with(
+            pipeline._DELETE_OWN_MARKER, 1, "pipeline:latest_matching_task:owner-1", marker.encode(),
+        )
 
         redis.get.return_value = b"active-task"
         with patch("web.backend.routers.pipeline.get_task_state", return_value={"status": "running"}):

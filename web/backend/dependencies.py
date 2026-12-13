@@ -16,9 +16,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.auth import (
+    ALLOWED_DEV_ENVIRONMENTS,
     DEFAULT_DEV_USER_EMAIL,
     DEFAULT_DEV_USER_NAME,
+    DEV_BYPASS_AUTH_MODE,
     _auth_mode,
+    _current_environment,
     _ensure_dev_bypass_allowed,
     _ensure_dev_user,
 )
@@ -104,7 +107,7 @@ def _parse_tenant_id(value: object, *, source: str) -> uuid.UUID:
 
 
 def get_tenant_context(request: Request) -> TenantContext:
-    """Resolve tenant context from trusted request state or the tenant header."""
+    """Only local dev bypass may select a workspace without trusted middleware."""
     state_tenant_id = getattr(request.state, "tenant_id", None)
     if state_tenant_id is not None:
         return TenantContext(
@@ -115,6 +118,8 @@ def get_tenant_context(request: Request) -> TenantContext:
     header_tenant_id = (request.headers.get("X-Tenant-Id") or "").strip()
     if not header_tenant_id:
         return TenantContext()
+    if _auth_mode() != DEV_BYPASS_AUTH_MODE or _current_environment() not in ALLOWED_DEV_ENVIRONMENTS:
+        raise HTTPException(status_code=403, detail="Verified tenant context is required.")
     return TenantContext(
         tenant_id=_parse_tenant_id(header_tenant_id, source="X-Tenant-Id"),
         source="header",

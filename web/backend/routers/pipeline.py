@@ -14,7 +14,7 @@ import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, AsyncIterator, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Form, Request, Depends, Query
@@ -79,7 +79,7 @@ from web.backend.api_error_codes import (
     PIPELINE_TASK_INVALID_ID,
     PIPELINE_TASK_NOT_FOUND,
 )
-from ..dependencies import get_current_user, require_platform_admin
+from web.backend.dependencies import TenantContext, get_current_user, get_tenant_context, require_platform_admin
 from ..config import get_config
 from ..models.responses import (
     ApiError,
@@ -135,6 +135,18 @@ TASK_NOT_FOUND_OR_EXPIRED_DETAIL = "Task not found or expired"
 ACTIVE_TASK_ID_KEY_PREFIX = "pipeline:active_task_id"
 LATEST_MATCHING_TASK_ID_KEY_PREFIX = "pipeline:latest_matching_task"
 LATEST_UPLOAD_TASK_ID_KEY_PREFIX = "resume:upload:latest_task_id"
+_REPLACE_STALE_MARKER = """
+local current = redis.call('GET', KEYS[1])
+if current and current ~= ARGV[1] then return current end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', 3600)
+return ARGV[2]
+"""
+_DELETE_OWN_MARKER = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 STOP_PIPELINE_ERROR = "Failed to stop pipeline"
 STALE_RESUME_UPLOAD_TIMEOUT_SECONDS = 600
 RESUME_ETL_WAIT_TIMEOUT_SECONDS = float(
@@ -619,6 +631,11 @@ def _jobspy_health(config) -> Optional[FetchSourceHealthResponse]:
 def _active_task_key(owner_id: str) -> str:
     return f"{ACTIVE_TASK_ID_KEY_PREFIX}:{owner_id}"
 
+def _matching_marker_scope(owner_id: object, tenant_id: Optional[object]) -> str:
+    """Keep local keys compatible while separating each hosted workspace."""
+    owner = serialize_owner_id(owner_id)
+    return owner if tenant_id is None else f"{owner}:tenant:{tenant_id}"
+
 def _latest_matching_task_key(owner_id: str) -> str:
     return f"{LATEST_MATCHING_TASK_ID_KEY_PREFIX}:{owner_id}"
 
@@ -666,7 +683,7 @@ def get_fetch_sources(
     external_statuses: dict[str, dict[str, object]] = {}
     external_config = get_external_seed_fetcher_config()
     if include_status:
-        tenant_id = getattr(request.state, "tenant_id", None)
+        tenant_id = get_tenant_context(request).tenant_id
         external_statuses = dict(
             get_external_seed_fetcher_status(tenant_id=tenant_id).get("sources") or {}
         )
@@ -738,7 +755,7 @@ def fetch_seed_source_endpoint(
         _require_source_fetch_admin(request)
         summary = fetch_and_import_external_seed_source(
             body.source,
-            tenant_id=getattr(request.state, "tenant_id", None),
+            tenant_id=get_tenant_context(request).tenant_id,
             limit=body.limit,
         )
         status_code = 200 if summary.success else 429
@@ -767,11 +784,12 @@ def fetch_seed_source_endpoint(
     },
 )
 def process_imported_jobs_endpoint(
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     user: Annotated[None, Depends(require_platform_admin)] = None,
 ):
     """Trigger extraction and embedding for already imported jobs."""
     try:
-        return _start_imported_job_processing(user)
+        return _start_imported_job_processing(user, tenant_id=tenant_context.tenant_id)
     except PipelineApiError as exc:
         return _pipeline_error_response(exc)
 
@@ -806,7 +824,7 @@ def run_matching_pipeline_endpoint(
         500: Internal error starting the pipeline.
     """
     try:
-        response = _start_matching(user, tenant_id=getattr(request.state, "tenant_id", None))
+        response = _start_matching(user, tenant_id=get_tenant_context(request).tenant_id)
         _bind_public_operation_lease(request, response.task_id)
         return response
     except PipelineApiError as exc:
@@ -925,12 +943,28 @@ def _task_state_belongs_to_owner(state: dict, owner_id) -> bool:
     return serialize_owner_id(state_owner) == serialize_owner_id(owner_id)
 
 
-def _ensure_task_visible_to_owner(state: dict, owner_id) -> None:
-    """Hide task state unless Redis says it belongs to the authenticated owner."""
-    if _task_state_belongs_to_owner(state, owner_id):
-        return
-    task_id = state.get("task_id")
-    if task_id and _active_task_id_for_owner(owner_id) == str(task_id):
+def _task_matches_scope(
+    state: dict[str, Any], owner_id: object, tenant_id: Optional[object], task_id: str,
+) -> bool:
+    """Reject contradictions even if a scoped Redis marker points at this task."""
+    if state.get("task_id") is not None and str(state["task_id"]) != task_id:
+        return False
+    if str(state.get("tenant_id")) != str(tenant_id):
+        return False
+    # Legacy ownerless orchestrator events also require a scoped marker at the call site.
+    return state.get("owner_id") is None or _task_state_belongs_to_owner(state, owner_id)
+
+
+def _ensure_task_visible_to_owner(
+    state: dict[str, Any], owner_id: object, *, tenant_id: Optional[object] = None,
+    task_id: Optional[str] = None,
+) -> None:
+    """Only legacy ownerless events may use a scoped active marker as proof."""
+    requested_id = task_id or str(state.get("task_id") or "")
+    if _task_matches_scope(state, owner_id, tenant_id, requested_id) and (
+        state.get("owner_id") is not None
+        or (requested_id and _active_task_id_for_owner(owner_id, tenant_id=tenant_id) == requested_id)
+    ):
         return
     _raise_pipeline_error(
         status_code=404,
@@ -939,11 +973,11 @@ def _ensure_task_visible_to_owner(state: dict, owner_id) -> None:
     )
 
 
-def _active_task_id_for_owner(owner_id) -> str | None:
+def _active_task_id_for_owner(owner_id: object, *, tenant_id: Optional[object] = None) -> str | None:
     """Return the active matching task id for an owner when Redis is reachable."""
     try:
         redis = get_redis_client()
-        task_id_raw = redis.get(_active_task_key(serialize_owner_id(owner_id)))
+        task_id_raw = redis.get(_active_task_key(_matching_marker_scope(owner_id, tenant_id)))
     except Exception:
         logger.warning("Failed to load active task marker for owner", exc_info=True)
         return None
@@ -1502,6 +1536,7 @@ def _write_resume_ready_state(
         "resume_fingerprint": resume_fingerprint,
         "upload_id": upload_id,
         "owner_id": owner_key,
+        "tenant_id": str(tenant_id) if tenant_id is not None else None,
         "matching_task_id": None,
         "trigger": trigger,
         "started_at": previous_state.get("started_at") or now,
@@ -1639,25 +1674,32 @@ def _set_initial_matching_task_state(
         logger.warning("Failed to set initial Redis task state for %s", task_id)
 
 
-def _claim_active_task_id(redis, owner_id: str, task_id: str) -> str:
+def _claim_active_task_id(
+    redis: Any, owner_id: str, task_id: str, *, tenant_id: Optional[object] = None,
+) -> str:
     """Atomically claim the active matching slot or return the current winner."""
     if not redis:
         return task_id
 
     try:
-        active_key = _active_task_key(owner_id)
+        active_key = _active_task_key(_matching_marker_scope(owner_id, tenant_id))
         if redis.set(active_key, task_id, ex=3600, nx=True):
             return task_id
 
-        active_task_id = _active_matching_task_id(redis, owner_id)
+        observed = redis.get(active_key)
+        active_task_id = _active_matching_task_id(redis, owner_id, tenant_id=tenant_id)
         if active_task_id:
             return active_task_id
 
-        # Existing marker is stale or points at a terminal task; replace it.
-        redis.set(active_key, task_id, ex=3600)
+        # A second claimant may have replaced the stale marker during the status check.
+        winner = redis.eval(_REPLACE_STALE_MARKER, 1, active_key, observed or "", task_id)
+        return _decode_redis_value(winner)
     except Exception:
         logger.warning("Failed to claim active_task_id in Redis for %s", task_id)
-    return task_id
+        _raise_pipeline_error(
+            status_code=503, code=PIPELINE_MATCH_START_FAILED,
+            message="Matching is temporarily unavailable. Please retry.",
+        )
 
 
 def _matching_task_marker_payload(
@@ -1747,7 +1789,7 @@ def _clear_latest_matching_task_marker(redis, owner_id: str, task_id: str) -> No
             return
         marker = json.loads(_decode_redis_value(marker_raw))
         if str(marker.get("task_id")) == str(task_id):
-            redis.delete(key)
+            redis.eval(_DELETE_OWN_MARKER, 1, key, marker_raw)
     except Exception:
         logger.warning("Failed to clear latest matching task marker for %s", task_id)
 
@@ -1788,6 +1830,7 @@ def _enqueue_matching_job_or_500(
                         "step": "initializing",
                         "task_type": "matching",
                         "owner_id": owner_id,
+                        "tenant_id": str(tenant_id) if tenant_id is not None else None,
                         "upload_id": upload_id,
                         "resume_fingerprint": fingerprint,
                         "trigger": trigger,
@@ -1800,10 +1843,8 @@ def _enqueue_matching_job_or_500(
             logger.warning("Failed to write failed state for unqueued task %s", task_id)
         if redis:
             try:
-                active_key = _active_task_key(owner_id)
-                active_value = redis.get(active_key)
-                if active_value and _decode_redis_value(active_value) == task_id:
-                    redis.delete(active_key)
+                active_key = _active_task_key(_matching_marker_scope(owner_id, tenant_id))
+                redis.eval(_DELETE_OWN_MARKER, 1, active_key, task_id)
             except Exception:
                 logger.warning("Failed to clear active task marker after enqueue failure")
         _raise_pipeline_error(
@@ -1813,18 +1854,23 @@ def _enqueue_matching_job_or_500(
         )
 
 
-def _active_matching_task_id(redis, owner_id: str) -> Optional[str]:
+def _active_matching_task_id(
+    redis: Any, owner_id: str, *, tenant_id: Optional[object] = None,
+) -> Optional[str]:
     """Return an active matching task for this owner if one is still running."""
     if not redis:
         return None
 
     try:
-        active_id_raw = redis.get(_active_task_key(owner_id))
+        active_id_raw = redis.get(_active_task_key(_matching_marker_scope(owner_id, tenant_id)))
         if not active_id_raw:
             return None
         active_id = _decode_redis_value(active_id_raw)
         state = get_task_state(active_id)
-        if state and state.get("status") in ACTIVE_MATCHING_STATUSES:
+        if (
+            state and state.get("status") in ACTIVE_MATCHING_STATUSES
+            and _task_matches_scope(state, owner_id, tenant_id, active_id)
+        ):
             return active_id
     except Exception:
         logger.warning("Failed to load active matching task for owner", exc_info=True)
@@ -1845,14 +1891,15 @@ def _enqueue_matching_for_ready_resume(
 
     owner_key = serialize_owner_id(owner_id)
     redis = _get_matching_redis_client()
-    active_task_id = _active_matching_task_id(redis, owner_key)
+    marker_scope = _matching_marker_scope(owner_key, tenant_id)
+    active_task_id = _active_matching_task_id(redis, owner_key, tenant_id=tenant_id)
     if active_task_id:
         return active_task_id
 
     if trigger != "manual":
         latest_task_id = _latest_matching_task_for_upload(
             redis,
-            owner_key,
+            marker_scope,
             upload_id=upload_id,
             resume_fingerprint=resume_fingerprint,
         )
@@ -1889,12 +1936,17 @@ def _enqueue_matching_for_ready_resume(
         trigger=trigger,
         tenant_id=str(tenant_id) if tenant_id is not None else None,
     )
-    claimed_task_id = _claim_active_task_id(redis, owner_key, task_id)
+    try:
+        claimed_task_id = _claim_active_task_id(redis, owner_key, task_id, tenant_id=tenant_id)
+    except PipelineApiError:
+        if raise_on_failure:
+            raise
+        return None
     if claimed_task_id != task_id:
         return claimed_task_id
     _store_latest_matching_task_marker(
         redis,
-        owner_key,
+        marker_scope,
         task_id=task_id,
         upload_id=upload_id,
         resume_fingerprint=resume_fingerprint,
@@ -1911,7 +1963,7 @@ def _enqueue_matching_for_ready_resume(
             tenant_id=tenant_id,
         )
     except PipelineApiError:
-        _clear_latest_matching_task_marker(redis, owner_key, task_id)
+        _clear_latest_matching_task_marker(redis, marker_scope, task_id)
         if raise_on_failure:
             raise
         logger.warning(
@@ -1955,12 +2007,13 @@ def _start_matching(user, *, tenant_id=None) -> PipelineTaskResponse:
     )
 
 
-def _start_imported_job_processing(user) -> PipelineTaskResponse:
+def _start_imported_job_processing(user: object, *, tenant_id: Optional[object] = None) -> PipelineTaskResponse:
     """Start extract/embed processing for imported jobs through the orchestrator."""
     owner_id = resolve_owner_id(user)
     owner_key = serialize_owner_id(owner_id)
     redis = get_redis_client()
-    _ensure_no_active_matching_task(redis, owner_key)
+    marker_scope = _matching_marker_scope(owner_key, tenant_id)
+    _ensure_no_active_matching_task(redis, marker_scope)
 
     try:
         from web.backend.services.clients import orchestrator_client
@@ -1984,7 +2037,7 @@ def _start_imported_job_processing(user) -> PipelineTaskResponse:
 
     now = _utc_now_iso()
     try:
-        redis.set(_active_task_key(owner_key), task_id, ex=3600)
+        redis.set(_active_task_key(marker_scope), task_id, ex=3600)
         set_task_state(
             task_id,
             {
@@ -1993,6 +2046,7 @@ def _start_imported_job_processing(user) -> PipelineTaskResponse:
                 "step": result.get("current_stage") or "loading_resume",
                 "task_type": "job_processing",
                 "owner_id": owner_key,
+                "tenant_id": str(tenant_id) if tenant_id is not None else None,
                 "result": result.get("result", {}) or {},
                 "started_at": now,
                 "updated_at": now,
@@ -2009,12 +2063,12 @@ def _start_imported_job_processing(user) -> PipelineTaskResponse:
     )
 
 
-def _stop_matching(user) -> PipelineTaskResponse:
+def _stop_matching(user: object, *, tenant_id: Optional[object] = None) -> PipelineTaskResponse:
     """Cooperatively cancel the active matching task."""
     try:
         redis = get_redis_client()
         owner_id = serialize_owner_id(resolve_owner_id(user))
-        active_id_raw = redis.get(_active_task_key(owner_id))
+        active_id_raw = redis.get(_active_task_key(_matching_marker_scope(owner_id, tenant_id)))
         if not active_id_raw:
             _raise_pipeline_error(
                 status_code=404,
@@ -2024,11 +2078,9 @@ def _stop_matching(user) -> PipelineTaskResponse:
 
         task_id = active_id_raw if isinstance(active_id_raw, str) else active_id_raw.decode()
         state = get_task_state(task_id)
-        if not state or state.get("status") not in (
-            "pending",
-            "running",
-            "cancellation_requested",
-            "persisting",
+        if (
+            not state or state.get("status") not in ACTIVE_MATCHING_STATUSES
+            or not _task_matches_scope(state, owner_id, tenant_id, task_id)
         ):
             _raise_pipeline_error(
                 status_code=404,
@@ -2036,12 +2088,10 @@ def _stop_matching(user) -> PipelineTaskResponse:
                 message="No active pipeline to stop.",
             )
 
-        cancelled_state = {"status": "cancellation_requested"}
+        cancelled_state = {**state, "status": "cancellation_requested"}
         normalized_step = _normalize_matching_step(state.get("step"), default="initializing")
         if normalized_step:
             cancelled_state["step"] = normalized_step
-        if state.get("result"):
-            cancelled_state["result"] = state.get("result")
         set_task_cancellation_requested(task_id, ttl=3600)
         set_task_state(task_id, cancelled_state, ttl=3600)
 
@@ -2084,7 +2134,7 @@ def get_pipeline_status(
     - failed: Pipeline encountered an error
     """
     owner_id = resolve_owner_id(user)
-    tenant_id = getattr(request.state, "tenant_id", None) if request is not None else None
+    tenant_id = get_tenant_context(request).tenant_id if request is not None else None
     # Check Redis first — task state is written by the scorer-matcher consumer
     try:
         state = get_task_state(task_id)
@@ -2092,11 +2142,7 @@ def get_pipeline_status(
         state = None
     if state:
         try:
-            _ensure_task_visible_to_owner(state, owner_id)
-            if state.get("tenant_id") is not None and str(state["tenant_id"]) != str(tenant_id):
-                _raise_pipeline_error(
-                    status_code=404, code=PIPELINE_TASK_NOT_FOUND, message=TASK_NOT_FOUND_DETAIL,
-                )
+            _ensure_task_visible_to_owner(state, owner_id, tenant_id=tenant_id, task_id=task_id)
         except PipelineApiError as exc:
             return _pipeline_error_response(exc)
         return _build_pipeline_status_response(task_id, state)
@@ -2113,7 +2159,7 @@ def get_pipeline_status(
     if durable_state is not None:
         return _build_pipeline_status_response(task_id, durable_state)
 
-    if _active_task_id_for_owner(owner_id) != task_id:
+    if _active_task_id_for_owner(owner_id, tenant_id=tenant_id) != task_id:
         return _pipeline_error_response(
             PipelineApiError(
                 status_code=404,
@@ -2159,26 +2205,32 @@ def get_pipeline_status(
 
 
 @router.get("/active", response_model=Optional[PipelineStatusResponse])
-def get_active_pipeline_task(user: Annotated[None, Depends(get_current_user)] = None):
+def get_active_pipeline_task(
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
+    user: Annotated[None, Depends(get_current_user)] = None,
+) -> Optional[PipelineStatusResponse]:
     """
     Get the currently running pipeline task, if any.
 
     Useful for frontend recovery on page refresh.
     """
-    return _get_active_task(user)
+    return _get_active_task(user, tenant_id=tenant_context.tenant_id)
 
 
-def _get_active_task(user) -> Optional[PipelineStatusResponse]:
+def _get_active_task(user: object, *, tenant_id: Optional[object] = None) -> Optional[PipelineStatusResponse]:
     """Return the active matching task from Redis, or None if nothing is running."""
     try:
         owner_key = serialize_owner_id(resolve_owner_id(user))
         redis = get_redis_client()
-        task_id_raw = redis.get(_active_task_key(owner_key))
+        task_id_raw = redis.get(_active_task_key(_matching_marker_scope(owner_key, tenant_id)))
         if not task_id_raw:
             return None
         task_id = task_id_raw if isinstance(task_id_raw, str) else task_id_raw.decode()
         state = get_task_state(task_id)
-        if not state or state.get("status") not in ACTIVE_MATCHING_STATUSES:
+        if (
+            not state or state.get("status") not in ACTIVE_MATCHING_STATUSES
+            or not _task_matches_scope(state, owner_key, tenant_id, task_id)
+        ):
             return None
         return _build_pipeline_status_response(task_id, state)
     except Exception:
@@ -2193,7 +2245,10 @@ def _get_active_task(user) -> Optional[PipelineStatusResponse]:
         500: {"model": ApiError, "description": "Internal server error"},
     }
 )
-def stop_matching_pipeline(user: Annotated[None, Depends(get_current_user)] = None):
+def stop_matching_pipeline(
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
+    user: Annotated[None, Depends(get_current_user)] = None,
+) -> PipelineTaskResponse | JSONResponse:
     """
     Stop the currently running pipeline task.
 
@@ -2202,7 +2257,7 @@ def stop_matching_pipeline(user: Annotated[None, Depends(get_current_user)] = No
         500: Internal error stopping the pipeline.
     """
     try:
-        return _stop_matching(user)
+        return _stop_matching(user, tenant_id=tenant_context.tenant_id)
     except PipelineApiError as exc:
         return _pipeline_error_response(exc)
 
@@ -2232,6 +2287,7 @@ def select_ready_resume(
     user: Annotated[None, Depends(get_current_user)] = None,
 ):
     """Commit a new latest-upload intent for an already-ready resume hash."""
+    tenant_id = get_tenant_context(request).tenant_id
     try:
         owner_id = resolve_owner_id(user)
         owner_key = serialize_owner_id(owner_id)
@@ -2264,7 +2320,7 @@ def select_ready_resume(
             upload_id=upload_id,
             resume_fingerprint=resume_fingerprint,
             trigger="resume_selected",
-            tenant_id=getattr(request.state, "tenant_id", None),
+            tenant_id=tenant_id,
         )
         phase = _resume_phase_from_step("completed", None)
 
@@ -2307,6 +2363,7 @@ async def retry_resume(
     """Retry a failed upload attempt by explicit upload_id."""
     import uuid as _uuid
 
+    tenant_id = get_tenant_context(request).tenant_id
     owner_id = resolve_owner_id(user)
     owner_key = serialize_owner_id(owner_id)
     retry_upload_id: Optional[str] = None
@@ -2415,7 +2472,7 @@ async def retry_resume(
             owner_id,
             source_resume_fingerprint,
             source_resume_hash,
-            getattr(request.state, "tenant_id", None),
+            tenant_id,
         )
     )
     _upload_tasks.add(orchestrator_task)
@@ -2494,7 +2551,9 @@ async def _preflight_task_check(orchestrator_url: str, _task_id: str) -> None:
         logger.warning("Pre-flight check failed: %s", type(e).__name__)
 
 
-async def _stream_local_task_sse(task_id: str):
+async def _stream_local_task_sse(
+    task_id: str, *, owner_id: Optional[object] = None, tenant_id: Optional[object] = None,
+) -> AsyncIterator[str]:
     """Poll Redis task state and emit SSE events for a running task."""
     timeout = 600.0
     poll_interval = 1.5
@@ -2504,6 +2563,11 @@ async def _stream_local_task_sse(task_id: str):
     while elapsed < timeout:
         try:
             state = await asyncio.to_thread(get_task_state, task_id)
+            if state is not None and owner_id is not None:
+                await asyncio.to_thread(
+                    _ensure_task_visible_to_owner, state, owner_id,
+                    tenant_id=tenant_id, task_id=task_id,
+                )
         except Exception:
             state = None
 
@@ -2542,8 +2606,9 @@ async def _stream_local_task_sse(task_id: str):
 )
 async def pipeline_events(
     task_id: str,
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     user: Annotated[None, Depends(get_current_user)] = None,
-):
+) -> StreamingResponse:
     """
     Server-Sent Events endpoint for real-time pipeline status updates.
 
@@ -2568,14 +2633,17 @@ async def pipeline_events(
     except Exception:
         state = None
 
+    owner_id = resolve_owner_id(user)
+    tenant_id = tenant_context.tenant_id
     if state is not None:
-        owner_id = resolve_owner_id(user)
         try:
-            _ensure_task_visible_to_owner(state, owner_id)
+            await asyncio.to_thread(
+                _ensure_task_visible_to_owner, state, owner_id, tenant_id=tenant_id, task_id=task_id,
+            )
         except PipelineApiError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         return StreamingResponse(
-            _stream_local_task_sse(task_id),
+            _stream_local_task_sse(task_id, owner_id=owner_id, tenant_id=tenant_id),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -2592,8 +2660,7 @@ async def pipeline_events(
     if not orchestrator_url:
         raise HTTPException(status_code=404, detail=TASK_NOT_FOUND_DETAIL)
 
-    owner_id = resolve_owner_id(user)
-    if _active_task_id_for_owner(owner_id) != task_id:
+    if await asyncio.to_thread(_active_task_id_for_owner, owner_id, tenant_id=tenant_id) != task_id:
         raise HTTPException(status_code=404, detail=TASK_NOT_FOUND_DETAIL)
 
     await _preflight_task_check(orchestrator_url, task_id)
@@ -2619,6 +2686,7 @@ async def pipeline_events(
 )
 def get_resume_status(
     task_id: str,
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     user: Annotated[None, Depends(get_current_user)] = None,
 ):
     """
@@ -2640,6 +2708,9 @@ def get_resume_status(
         state: Optional[dict] = None
         try:
             state = _get_owned_resume_task_state(task_id, owner_id)
+            # Uploads are owner-scoped, but the linked matching run is tenant-scoped.
+            if str(state.get("tenant_id")) != str(tenant_context.tenant_id):
+                state = {**state, "matching_task_id": None}
         except PipelineApiError as exc:
             if exc.status_code != 404:
                 raise
@@ -2720,7 +2791,7 @@ async def upload_resume_endpoint(
 
         resume_hash = _compute_and_verify_hash(content, resume_hash)
         owner_id = resolve_owner_id(user)
-        tenant_id = getattr(request.state, "tenant_id", None)
+        tenant_id = get_tenant_context(request).tenant_id
         owner_key = serialize_owner_id(owner_id)
         resume_fingerprint = build_resume_fingerprint(owner_id, resume_hash)
 
