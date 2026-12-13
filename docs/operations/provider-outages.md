@@ -15,6 +15,41 @@ suite or verify two hosted accounts.
 | Provider reports `endpoint_not_found` or `invalid_auth` | Verify the base path and API version privately, then check the key, permissions and account. The status response displays only the origin. | Correct the configuration before retrying. An ambiguous 404 or 410 or a rejected credential stops the chain. |
 | Queue unavailable | Check Redis connectivity, worker readiness, queue depth and failed jobs. | Restore service, check pending evaluations and run recovery only for eligible jobs. Alerts use the same queue infrastructure, so monitor it independently. |
 
+## When a queue stops moving
+
+1. In **Job Management → Job inventory**, check the LLM queue, its pause flag
+   and the provider status. Administrators can also inspect
+   `GET /api/pipeline-runs/llm-evaluations/queue`. The database and Redis
+   counts overlap. A pending database row may already have a queued job.
+   The dashboard excludes the maintenance timer from active review counts.
+2. In the worker environment, run
+   `rtk proxy uv run --frozen python -m core.llm_evaluation_worker --check-readiness`.
+   A nonzero exit can mean Redis is unreachable, no review worker is registered,
+   or a delayed job is more than two minutes overdue. Check that the web service
+   and worker use the same Redis database. The standard review worker starts
+   the scheduler. Restore the worker and scheduler before retrying jobs.
+3. The recovery sweep runs every five minutes by default
+   (`LLM_EVALUATION_SWEEP_INTERVAL_SECONDS`). It skips active jobs, accounts at
+   capacity and reviews still in cooldown. It can recover running rows after
+   30 minutes. A pause leaves the timer running so recovery can resume later.
+4. The default retry intervals are 60, 300 and 900 seconds. A longer provider
+   cooldown takes precedence. Set `LLM_EVALUATION_RETRY_MAX=0` on the producers
+   and worker to disable automatic retries for new review jobs. A failed review
+   with `queue_state=retry_exhausted` requires a manual retry once the cause
+   has been resolved and the cooldown has ended.
+5. For extraction, embeddings and matching, check the orchestrator's stream
+   backlog log. **Undelivered** counts work waiting for a consumer. **Pending**
+   counts deliveries awaiting acknowledgement. **Retained** includes completed
+   messages. A live handler refreshes its delivery every 20 seconds. After
+   60 seconds without a refresh a worker can reclaim an abandoned delivery,
+   including after a same-name restart. Preserve Redis data during recovery.
+
+Deploy the updated web service and worker images together. Restart the review,
+extraction, embedding, matching and notification workers so they load the new
+recovery logic. Check that the next sweep runs and a test review completes.
+Use the [staging checklist](staging-validation.md) to validate replacement
+models before sending them user data.
+
 ## API behavior
 
 - `POST /api/pipeline/source-fetch` returns counts and `status`. A valid empty response is successful. Mixed or skipped rows can produce `partial`. A rejected worker response cannot become a successful empty fetch. The source catalog at `GET /api/pipeline/sources?include_status=true` retains the last success across failures.
