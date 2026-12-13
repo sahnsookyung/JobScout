@@ -2,10 +2,11 @@
 Service client for calling internal microservices.
 """
 
-import os
 import logging
+import os
 import threading
 import time
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -44,9 +45,22 @@ def _validate_url(url: str, env_var: str) -> str:
     if not url:
         logger.warning(f"{env_var} not configured - client will be unavailable")
         return ""
-    parsed = urlparse(url)
-    if not parsed.scheme or parsed.scheme not in ('http', 'https') or not parsed.netloc:
-        raise RuntimeError(f"{env_var} must be a valid HTTP/HTTPS URL, got: {url}")
+    try:
+        parsed = urlparse(url)
+        valid = (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname
+            and parsed.port != 0
+            and parsed.username is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise RuntimeError(
+            f"{env_var} must be a valid HTTP/HTTPS URL without credentials, query or fragment"
+        )
     return url
 
 
@@ -57,36 +71,36 @@ def resolve_service_url(internal_env_var: str, external_env_var: str) -> str:
 
 class ServiceClient:
 
-    def __init__(self, base_url: str, timeout: int = 30, env_var: str = ""):
+    def __init__(self, base_url: str, timeout: int = 30, env_var: str = "") -> None:
         if env_var:
             self.base_url = _validate_url(base_url, env_var)
         else:
             self.base_url = base_url
         self.timeout = timeout
-        self._lock = threading.Lock()
         self._http_client = httpx.Client(timeout=self.timeout)
 
     def close(self) -> None:
         """Close the underlying HTTP client and release connections."""
         self._http_client.close()
 
-    def _request(self, method: str, path: str, **kwargs) -> dict:
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict:
         if not self.base_url:
             raise RuntimeError("Service client not configured - base URL is empty")
         url = f"{self.base_url}{path}"
         try:
-            with self._lock:
-                response = self._http_client.request(method, url, **kwargs)  # codeql[py/partial-ssrf] base_url is env-var-configured, not user-supplied
+            # HTTPX shares its connection pool across threads. A request-wide lock
+            # would block status polls behind unrelated, long-running uploads.
+            response = self._http_client.request(method, url, **kwargs)  # codeql[py/partial-ssrf] base_url is env-var-configured
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as e:
-            logger.exception("Service returned error: %s %s - %s", method, url, e.response.status_code)
+            logger.error("Service returned error: %s %s HTTP %s", type(self).__name__, method, e.response.status_code)
             raise
-        except httpx.RequestError:
-            logger.exception("Service call failed: %s %s", method, url)
+        except httpx.RequestError as exc:
+            logger.error("Service call failed: %s %s %s", type(self).__name__, method, type(exc).__name__)
             raise
         except ValueError:
-            logger.exception("Invalid JSON response: %s %s", method, url)
+            logger.error("Invalid JSON response: %s %s", type(self).__name__, method)
             raise
     
     def get(self, path: str, **kwargs) -> dict:
@@ -252,10 +266,10 @@ class OrchestratorClient(ServiceClient):
                     pass
                 else:
                     # Other HTTP errors - log and continue polling
-                    logger.warning(f"HTTP error polling task {task_id}: {e}")
+                    logger.warning("HTTP error polling task: HTTP %s", e.response.status_code)
             except httpx.RequestError as e:
                 # Connection errors - log and continue polling
-                logger.warning(f"Connection error polling task {task_id}: {e}")
+                logger.warning("Connection error polling task: %s", type(e).__name__)
 
             remaining = deadline - _poll_clock()
             if remaining <= 0:
