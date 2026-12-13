@@ -16,12 +16,13 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from core.config_loader import load_config
-from core.llm_evaluation import MatchLlmEvaluationService
+from core.llm_evaluation import MatchLlmEvaluationService, evaluation_identity_clause
 from database.database import SessionLocal, worker_database_context
 from database.models import (
     LLM_EVALUATION_FAILED,
     LLM_EVALUATION_PENDING,
     LLM_EVALUATION_RUNNING,
+    SYSTEM_OWNER_ID,
     LlmMatchEvaluation,
 )
 
@@ -239,11 +240,20 @@ def _update_evaluation_queue_metadata(
     if not updates:
         return
 
-    with worker_database_context(user_id=owner_id, tenant_id=tenant_id):
+    worker_owner = SYSTEM_OWNER_ID if owner_id is None else owner_id
+    with worker_database_context(user_id=worker_owner, tenant_id=tenant_id):
         db = SessionLocal()
         try:
-            evaluation = db.get(LlmMatchEvaluation, lookup_id)
-            if evaluation is None or evaluation.deleted_at is not None:
+            stmt = (
+                select(LlmMatchEvaluation)
+                .where(
+                    evaluation_identity_clause(lookup_id, owner_id=worker_owner, tenant_id=tenant_id),
+                    LlmMatchEvaluation.deleted_at.is_(None),
+                )
+                .with_for_update()
+            )
+            evaluation = db.execute(stmt).scalar_one_or_none()
+            if evaluation is None:
                 return
             analysis = dict(evaluation.analysis) if isinstance(evaluation.analysis, dict) else {}
             existing_queue_metadata = analysis.get("queue")
@@ -476,13 +486,14 @@ def _claim_evaluation_for_execution(
 
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_after_minutes)
     now = datetime.now(timezone.utc)
-    with worker_database_context(user_id=owner_id, tenant_id=tenant_id):
+    worker_owner = SYSTEM_OWNER_ID if owner_id is None else owner_id
+    with worker_database_context(user_id=worker_owner, tenant_id=tenant_id):
         db = SessionLocal()
         try:
             stmt = (
                 update(LlmMatchEvaluation)
                 .where(
-                    LlmMatchEvaluation.id == lookup_id,
+                    evaluation_identity_clause(lookup_id, owner_id=worker_owner, tenant_id=tenant_id),
                     LlmMatchEvaluation.deleted_at.is_(None),
                     or_(
                         LlmMatchEvaluation.status == LLM_EVALUATION_PENDING,
@@ -530,13 +541,14 @@ def _mark_evaluation_worker_failure(
         logger.warning("Skipping invalid failed LLM evaluation id %s", evaluation_id)
         return False
 
-    with worker_database_context(user_id=owner_id, tenant_id=tenant_id):
+    worker_owner = SYSTEM_OWNER_ID if owner_id is None else owner_id
+    with worker_database_context(user_id=worker_owner, tenant_id=tenant_id):
         db = SessionLocal()
         try:
             result = db.execute(
                 update(LlmMatchEvaluation)
                 .where(
-                    LlmMatchEvaluation.id == lookup_id,
+                    evaluation_identity_clause(lookup_id, owner_id=worker_owner, tenant_id=tenant_id),
                     LlmMatchEvaluation.deleted_at.is_(None),
                     LlmMatchEvaluation.status == LLM_EVALUATION_RUNNING,
                 )
@@ -793,7 +805,8 @@ def process_llm_evaluation_task(
         logger.info("Skipping LLM evaluation %s because it is already claimed or terminal", evaluation_id)
         return str(evaluation_id)
 
-    with worker_database_context(user_id=owner_id, tenant_id=tenant_id):
+    worker_owner = SYSTEM_OWNER_ID if owner_id is None else owner_id
+    with worker_database_context(user_id=worker_owner, tenant_id=tenant_id):
         db = SessionLocal()
         try:
             service = MatchLlmEvaluationService(db)

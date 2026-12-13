@@ -4,9 +4,12 @@ from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from core.llm_evaluation import (
     LlmJudgeConflictError,
@@ -19,6 +22,7 @@ from core.llm_evaluation import (
 )
 from core.llm.provider_chain import LLMProviderCandidate, LLMProviderChain
 from core.resume_evidence_selection import select_relevant_resume_evidence_units
+from database.database import worker_database_context
 from database.models import (
     LLM_EVALUATION_DELETED,
     LLM_EVALUATION_FAILED,
@@ -321,7 +325,7 @@ def test_start_for_match_reuses_running_cache_without_queueing():
 def test_run_pending_evaluation_loads_row_and_runs_provider():
     db = Mock()
     evaluation = _evaluation(status=LLM_EVALUATION_PENDING)
-    db.get.return_value = evaluation
+    db.execute.return_value = _ScalarResult(value=evaluation)
     service = _service(db=db)
     service._run_provider = Mock()
 
@@ -346,7 +350,7 @@ def test_run_pending_evaluation_skips_invalid_missing_deleted_and_terminal_rows(
     assert service.run_pending_evaluation("not-a-uuid", {"safe": "payload"}) is None
 
     db = Mock()
-    db.get.return_value = None
+    db.execute.return_value = _ScalarResult(value=None)
     service = _service(db=db)
     assert service.run_pending_evaluation(
         "00000000-0000-4000-8000-000000000302",
@@ -356,7 +360,7 @@ def test_run_pending_evaluation_skips_invalid_missing_deleted_and_terminal_rows(
     deleted = _evaluation(status=LLM_EVALUATION_PENDING)
     deleted.deleted_at = datetime.now(timezone.utc)
     db = Mock()
-    db.get.return_value = deleted
+    db.execute.return_value = _ScalarResult(value=deleted)
     service = _service(db=db)
     assert service.run_pending_evaluation(
         "00000000-0000-4000-8000-000000000303",
@@ -365,7 +369,7 @@ def test_run_pending_evaluation_skips_invalid_missing_deleted_and_terminal_rows(
 
     terminal = _evaluation(status=LLM_EVALUATION_SUCCEEDED)
     db = Mock()
-    db.get.return_value = terminal
+    db.execute.return_value = _ScalarResult(value=terminal)
     service = _service(db=db)
     assert service.run_pending_evaluation(
         "00000000-0000-4000-8000-000000000304",
@@ -378,35 +382,34 @@ def test_resume_pending_evaluation_covers_guard_and_rebuild_paths():
     assert service.resume_pending_evaluation("not-a-uuid") is None
 
     db = Mock()
-    db.get.return_value = None
+    db.execute.return_value = _ScalarResult(value=None)
     service = _service(db=db)
     assert service.resume_pending_evaluation("00000000-0000-4000-8000-000000000305") is None
 
     deleted = _evaluation(status=LLM_EVALUATION_PENDING)
     deleted.deleted_at = datetime.now(timezone.utc)
     db = Mock()
-    db.get.return_value = deleted
+    db.execute.return_value = _ScalarResult(value=deleted)
     service = _service(db=db)
     assert service.resume_pending_evaluation("00000000-0000-4000-8000-000000000306") is deleted
 
     terminal_failed = _evaluation(status=LLM_EVALUATION_FAILED)
     terminal_failed.retryable = False
     db = Mock()
-    db.get.return_value = terminal_failed
+    db.execute.return_value = _ScalarResult(value=terminal_failed)
     service = _service(db=db)
     assert service.resume_pending_evaluation("00000000-0000-4000-8000-000000000307") is terminal_failed
 
     succeeded = _evaluation(status=LLM_EVALUATION_SUCCEEDED)
     db = Mock()
-    db.get.return_value = succeeded
+    db.execute.return_value = _ScalarResult(value=succeeded)
     service = _service(db=db)
     assert service.resume_pending_evaluation("00000000-0000-4000-8000-000000000308") is succeeded
 
     missing_match = _evaluation(status=LLM_EVALUATION_PENDING)
     missing_match.job_match_id = None
     db = Mock()
-    db.get.return_value = missing_match
-    db.execute.return_value = _ScalarResult(value=None)
+    db.execute.side_effect = [_ScalarResult(value=missing_match), _ScalarResult(value=None)]
     service = _service(db=db)
     assert service.resume_pending_evaluation("00000000-0000-4000-8000-000000000309") is missing_match
     assert missing_match.status == LLM_EVALUATION_FAILED
@@ -418,11 +421,8 @@ def test_resume_pending_evaluation_covers_guard_and_rebuild_paths():
     retryable.retryable = True
     match = _match()
 
-    def get_model(model, _id):
-        return retryable if model is LlmMatchEvaluation else match
-
     db = Mock()
-    db.get.side_effect = get_model
+    db.execute.side_effect = [_ScalarResult(value=retryable), _ScalarResult(value=match)]
     service = _service(db=db)
     judge_input = SimpleNamespace(
         provider_payload={"safe": "payload"},
@@ -1440,17 +1440,69 @@ def test_evaluate_selection_run_returns_zero_when_unavailable_or_disabled():
     ) == {"attempted": 0, "reused": 0, "created": 0, "enqueued": 0, "failed": 0}
 
 
+def test_selection_limits_after_filtering_owner_resume_and_workspace() -> None:
+    # Minimal relational fixture exercises the actual query without requiring pgvector.
+    owner, tenant, run, job = uuid4(), uuid4(), uuid4(), uuid4()
+    other = uuid4()
+    eligible = uuid4()
+    with create_engine("sqlite://").begin() as connection:
+        sql = connection.exec_driver_sql
+        sql("CREATE TABLE match_selection_run (id, owner_id, tenant_id, resume_fingerprint, "
+            "lifecycle_status, is_current)")
+        sql("CREATE TABLE match_selection_item (selection_run_id, job_match_id, selection_tier, rank_position)")
+        sql("CREATE TABLE job_match (id, owner_id, tenant_id, resume_fingerprint, job_post_id)")
+        sql("CREATE TABLE job_post (id, tenant_id)")
+        sql("CREATE TABLE structured_resume (resume_fingerprint, owner_id)")
+        sql("INSERT INTO match_selection_run VALUES (?, ?, ?, 'fp', 'committed', 1)",
+            (run.hex, owner.hex, tenant.hex))
+        sql("INSERT INTO structured_resume VALUES ('fp', ?), ('other', ?)", (owner.hex, owner.hex))
+        sql("INSERT INTO job_post VALUES (?, ?)", (job.hex, tenant.hex))
+        for rank, (match_id, user, workspace, fingerprint) in enumerate([
+            (uuid4(), other, tenant, "fp"),
+            (uuid4(), owner, other, "fp"),
+            (uuid4(), owner, tenant, "other"),
+            (eligible, owner, tenant, "fp"),
+        ]):
+            sql("INSERT INTO job_match VALUES (?, ?, ?, ?, ?)",
+                (match_id.hex, user.hex, workspace.hex, fingerprint, job.hex))
+            sql("INSERT INTO match_selection_item VALUES (?, ?, 'primary', ?)",
+                (run.hex, match_id.hex, rank))
+        with Session(connection) as session:
+            service = _service(db=session)
+            service.start_for_match = Mock(return_value=SimpleNamespace(reused=True, should_run=False))
+            for user, workspace in ((other, tenant), (owner, other), (owner, None), (owner, tenant)):
+                service.evaluate_selection_run(run, owner_id=user, tenant_id=workspace, top_n=1)
+            service.start_for_match.assert_called_once_with(
+                eligible, owner_id=owner, tenant_id=tenant, force=False,
+            )
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_rebuild_match_scope_requires_same_job_fingerprint_and_owner(linked: bool) -> None:
+    evaluation = _evaluation(status=LLM_EVALUATION_RUNNING)
+    evaluation.tenant_id = "team-a"
+    if not linked:
+        evaluation.job_match_id = None
+    db = Mock()
+    db.execute.side_effect = [_ScalarResult(value=evaluation), _ScalarResult(value=None)]
+    service = _service(db=db)
+    service.build_judge_input = Mock()
+    with worker_database_context(user_id=evaluation.owner_id, tenant_id=evaluation.tenant_id):
+        service.resume_pending_evaluation(uuid4())
+    service.build_judge_input.assert_not_called()
+    query = db.execute.call_args.args[0].compile()
+    assert {"owner-1", "team-a", "job-1", "resume-fp"} <= set(query.params.values())
+    assert ("match-1" in query.params.values()) == linked
+    assert "job_match.owner_id =" in str(query)
+    assert "structured_resume.owner_id =" in str(query)
+    assert "job_post.tenant_id =" in str(query)
+    assert "summary_embedding" not in str(query)
+
+
 def test_evaluate_selection_run_counts_reuse_create_enqueue_failure_and_quota_stop(monkeypatch):
     db = Mock()
-    matches = [
-        SimpleNamespace(id="match-1"),
-        SimpleNamespace(id="match-2"),
-        SimpleNamespace(id="match-3"),
-        None,
-        SimpleNamespace(id="match-4"),
-    ]
     db.execute.return_value.scalars.return_value.all.return_value = [
-        SimpleNamespace(job_match=match) for match in matches
+        "match-1", "match-2", "match-3", "match-4",
     ]
     service = _service(db=db)
     service.start_for_match = Mock(

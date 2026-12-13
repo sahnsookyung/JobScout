@@ -14,9 +14,10 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import Select, and_, func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, contains_eager, joinedload
+from sqlalchemy.sql.elements import ColumnElement
 
 from core.config_loader import load_config
 from core.ephemeral_quota import (
@@ -37,22 +38,53 @@ from core.llm.provider_factory import build_llm_provider, runtime_llm_config_fro
 from core.redis_streams import _sanitize_log
 from core.resume_evidence_selection import select_relevant_resume_evidence_units
 from core.embedding_contract import current_embedding_space
+from database.database import current_database_tenant_id, current_database_user_id
 from database.models import (
     LLM_EVALUATION_DELETED,
     LLM_EVALUATION_FAILED,
     LLM_EVALUATION_PENDING,
     LLM_EVALUATION_RUNNING,
     LLM_EVALUATION_SUCCEEDED,
+    SYSTEM_OWNER_ID,
     JobMatch,
     JobMatchRequirement,
     JobPost,
     JobRequirementUnit,
     LlmMatchEvaluation,
+    MatchSelectionItem,
+    MatchSelectionRun,
     ResumeEvidenceUnitEmbedding,
     StructuredResume,
 )
+from database.repositories.match import match_visibility_clause
 
 logger = logging.getLogger(__name__)
+
+
+def evaluation_identity_clause(
+    evaluation_id: uuid.UUID, *, owner_id: Any, tenant_id: Any,
+) -> ColumnElement[bool]:
+    """Bind worker reads and writes to one owner and exact workspace."""
+    return and_(
+        LlmMatchEvaluation.id == evaluation_id,
+        LlmMatchEvaluation.owner_id == (SYSTEM_OWNER_ID if owner_id is None else owner_id),
+        LlmMatchEvaluation.tenant_id == tenant_id,
+    )
+
+
+def _visible_match_query(owner_id: Any, tenant_id: Any) -> Select[tuple[JobMatch]]:
+    return (
+        select(JobMatch)
+        .join(StructuredResume, StructuredResume.resume_fingerprint == JobMatch.resume_fingerprint)
+        .join(JobPost, JobPost.id == JobMatch.job_post_id)
+        .where(
+            JobMatch.owner_id == owner_id,
+            StructuredResume.owner_id == owner_id,
+            match_visibility_clause(tenant_id),
+        )
+        .options(contains_eager(JobMatch.job_post).defer(JobPost.summary_embedding))
+    )
+
 
 MATCH_LLM_JUDGE_SCHEMA_NAME = "match_llm_judge_v2"
 MATCH_LLM_JUDGE_SYSTEM_PROMPT = """
@@ -459,6 +491,14 @@ class MatchLlmEvaluationService:
             truncation=judge_input.truncation,
         )
 
+    def _get_worker_evaluation(self, evaluation_id: uuid.UUID) -> Optional[LlmMatchEvaluation]:
+        stmt = select(LlmMatchEvaluation).where(evaluation_identity_clause(
+            evaluation_id,
+            owner_id=current_database_user_id(),
+            tenant_id=current_database_tenant_id(),
+        ))
+        return self.db.execute(stmt).scalar_one_or_none()
+
     def run_pending_evaluation(
         self,
         evaluation_id: Any,
@@ -473,7 +513,7 @@ class MatchLlmEvaluationService:
             logger.warning("Skipping invalid LLM evaluation id %s", _sanitize_log(evaluation_id))
             return None
 
-        evaluation = self.db.get(LlmMatchEvaluation, lookup_id)
+        evaluation = self._get_worker_evaluation(lookup_id)
         if evaluation is None:
             logger.warning("Skipping missing LLM evaluation %s", _sanitize_log(evaluation_id))
             return None
@@ -500,7 +540,7 @@ class MatchLlmEvaluationService:
             logger.warning("Skipping invalid LLM evaluation id %s", _sanitize_log(evaluation_id))
             return None
 
-        evaluation = self.db.get(LlmMatchEvaluation, lookup_id)
+        evaluation = self._get_worker_evaluation(lookup_id)
         if evaluation is None:
             logger.warning("Skipping missing LLM evaluation %s", _sanitize_log(evaluation_id))
             return None
@@ -518,15 +558,15 @@ class MatchLlmEvaluationService:
             )
             return evaluation
 
-        match = None
+        # A deleted link can be rebuilt only from the same owner's job and
+        # resume. Never fall back to another match when a live link disagrees.
+        stmt = _visible_match_query(evaluation.owner_id, evaluation.tenant_id).where(
+            JobMatch.job_post_id == evaluation.job_post_id,
+            JobMatch.resume_fingerprint == evaluation.resume_fingerprint,
+        )
         if evaluation.job_match_id is not None:
-            match = self.db.get(JobMatch, evaluation.job_match_id)
-        if match is None:
-            stmt = select(JobMatch).where(
-                JobMatch.job_post_id == evaluation.job_post_id,
-                JobMatch.resume_fingerprint == evaluation.resume_fingerprint,
-            )
-            match = self.db.execute(stmt).scalar_one_or_none()
+            stmt = stmt.where(JobMatch.id == evaluation.job_match_id)
+        match = self.db.execute(stmt).scalar_one_or_none()
         if match is None:
             evaluation.status = LLM_EVALUATION_FAILED
             evaluation.error_code = "match_not_found"
@@ -636,29 +676,36 @@ class MatchLlmEvaluationService:
         if not self.is_available() or top_n <= 0:
             return {"attempted": 0, "reused": 0, "created": 0, "enqueued": 0, "failed": 0}
 
-        from database.models import MatchSelectionItem
         from core.llm_evaluation_queue import enqueue_llm_evaluation
 
         stmt = (
-            select(MatchSelectionItem)
+            select(MatchSelectionItem.job_match_id)
+            .join(MatchSelectionRun, MatchSelectionRun.id == MatchSelectionItem.selection_run_id)
+            .join(JobMatch, JobMatch.id == MatchSelectionItem.job_match_id)
+            .join(JobPost, JobPost.id == JobMatch.job_post_id)
+            .join(StructuredResume, StructuredResume.resume_fingerprint == JobMatch.resume_fingerprint)
             .where(
                 MatchSelectionItem.selection_run_id == selection_run_id,
                 MatchSelectionItem.selection_tier == "primary",
+                MatchSelectionRun.owner_id == owner_id,
+                MatchSelectionRun.tenant_id == tenant_id,
+                MatchSelectionRun.lifecycle_status == "committed",
+                MatchSelectionRun.is_current.is_(True),
+                JobMatch.owner_id == owner_id,
+                StructuredResume.owner_id == owner_id,
+                JobMatch.resume_fingerprint == MatchSelectionRun.resume_fingerprint,
+                match_visibility_clause(tenant_id),
             )
-            .options(joinedload(MatchSelectionItem.job_match))
             .order_by(MatchSelectionItem.rank_position.asc())
             .limit(min(top_n, int(self.judge_config.max_per_run)))
         )
-        items = list(self.db.execute(stmt).scalars().all())
+        match_ids = self.db.execute(stmt).scalars().all()
         stats = {"attempted": 0, "reused": 0, "created": 0, "enqueued": 0, "failed": 0}
-        for item in items:
-            match = item.job_match
-            if match is None:
-                continue
+        for match_id in match_ids:
             stats["attempted"] += 1
             try:
                 result = self.start_for_match(
-                    match.id,
+                    match_id,
                     owner_id=owner_id,
                     tenant_id=tenant_id,
                     force=False,
@@ -682,22 +729,11 @@ class MatchLlmEvaluationService:
                 break
             except Exception as exc:
                 stats["failed"] += 1
-                logger.warning("LLM judge skipped match %s: %s", _sanitize_log(match.id), exc)
+                logger.warning("LLM judge skipped match %s (%s)", _sanitize_log(match_id), type(exc).__name__)
         return stats
 
     def _get_match_for_owner(self, match_id: Any, *, owner_id: Any, tenant_id: Any | None) -> JobMatch:
-        stmt = (
-            select(JobMatch)
-            .join(StructuredResume, StructuredResume.resume_fingerprint == JobMatch.resume_fingerprint)
-            .join(JobPost, JobPost.id == JobMatch.job_post_id)
-            .where(
-                JobMatch.id == match_id,
-                StructuredResume.owner_id == owner_id,
-            )
-            .options(joinedload(JobMatch.job_post))
-        )
-        if tenant_id is not None:
-            stmt = stmt.where(JobPost.tenant_id == tenant_id)
+        stmt = _visible_match_query(owner_id, tenant_id).where(JobMatch.id == match_id)
         match = self.db.execute(stmt).scalar_one_or_none()
         if match is None:
             raise LookupError("Match not found")

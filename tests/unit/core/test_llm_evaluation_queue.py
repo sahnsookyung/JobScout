@@ -9,7 +9,7 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm.attributes import set_committed_value
 
 from core import llm_evaluation_queue
-from database.models import LLM_EVALUATION_FAILED, LlmMatchEvaluation
+from database.models import LLM_EVALUATION_FAILED, SYSTEM_OWNER_ID, LlmMatchEvaluation
 
 
 class _ExistingJob:
@@ -579,7 +579,7 @@ def test_update_queue_metadata_replaces_json_objects_for_dirty_tracking():
     }
     set_committed_value(evaluation, "analysis", original_analysis)
     db = Mock()
-    db.get.return_value = evaluation
+    db.execute.return_value.scalar_one_or_none.return_value = evaluation
 
     with patch("core.llm_evaluation_queue.SessionLocal", return_value=db):
         llm_evaluation_queue._update_evaluation_queue_metadata(
@@ -641,6 +641,35 @@ def test_claim_evaluation_rejects_invalid_id_without_db(caplog):
 
     session_local.assert_not_called()
     assert "Skipping invalid LLM evaluation id" in caplog.text
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("operation", ["claim", "failure", "metadata"])
+def test_queue_updates_are_bound_to_one_owner_and_workspace(
+    legacy: bool, operation: str,
+) -> None:
+    owner = None if legacy else str(uuid.uuid4())
+    tenant = None if legacy else str(uuid.uuid4())
+    evaluation_id = uuid.uuid4()
+    db = Mock()
+    db.execute.return_value.scalar_one_or_none.return_value = None
+    operations = {
+        "claim": llm_evaluation_queue._claim_evaluation_for_execution,
+        "failure": llm_evaluation_queue._mark_evaluation_worker_failure,
+        "metadata": llm_evaluation_queue._update_evaluation_queue_metadata,
+    }
+    options = {"queue_state": "queued"} if operation == "metadata" else {}
+    with patch.object(llm_evaluation_queue, "SessionLocal", return_value=db):
+        operations[operation](str(evaluation_id), owner_id=owner, tenant_id=tenant, **options)
+    query = db.execute.call_args.args[0].compile()
+    assert evaluation_id in query.params.values()
+    assert (owner or SYSTEM_OWNER_ID) in query.params.values()
+    assert "llm_match_evaluation.owner_id =" in str(query)
+    if legacy:
+        assert "llm_match_evaluation.tenant_id IS NULL" in str(query)
+    else:
+        assert tenant in query.params.values()
+        assert "llm_match_evaluation.tenant_id =" in str(query)
 
 
 def test_claim_evaluation_commits_rowcount_result():
