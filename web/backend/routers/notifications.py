@@ -10,8 +10,10 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from ..dependencies import (
+    TenantContext,
     get_current_user,
     get_db,
+    get_tenant_context,
     require_notifications_enabled,
     require_platform_admin,
 )
@@ -32,7 +34,7 @@ from ..models.responses import (
     QueueStatusResponse,
 )
 from notification import NotificationPriority
-from notification.exceptions import NotificationConfigurationError
+from notification.exceptions import NotificationConfigurationError, TransientNotificationError
 from ..services.notification_service import NotificationRateLimitError
 
 router = APIRouter(
@@ -97,6 +99,7 @@ def send_notification(
 def list_notification_deliveries(
     notification_service: Annotated[NotificationServiceWrapper, Depends(get_notification_service)],
     user: Annotated[object, Depends(get_current_user)],
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     channel_type: Annotated[str | None, Query(min_length=1)] = None,
     event_type: Annotated[str | None, Query(min_length=1)] = None,
     status_filter: Annotated[
@@ -111,6 +114,7 @@ def list_notification_deliveries(
         NotificationDeliveryResponse(**item)
         for item in notification_service.list_deliveries(
             user,
+            tenant_id=tenant_context.tenant_id,
             channel_type=channel_type,
             event_type=event_type,
             status=status_filter,
@@ -179,6 +183,8 @@ def send_notification_settings_test(
             user,
             request.channel_type,
         )
+    except TransientNotificationError as exc:
+        raise HTTPException(status_code=503, detail="Notification delivery unavailable") from exc
     except NotificationConfigurationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -207,6 +213,8 @@ def create_email_override(
     except NotificationRateLimitError as exc:
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
         raise HTTPException(status_code=429, detail=str(exc), headers=headers) from exc
+    except TransientNotificationError as exc:
+        raise HTTPException(status_code=503, detail="Verification email delivery unavailable") from exc
     except NotificationConfigurationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -226,10 +234,11 @@ def create_email_override(
 def verify_email_override(
     request: NotificationEmailVerificationRequest,
     notification_service: Annotated[NotificationServiceWrapper, Depends(get_notification_service)],
+    user: Annotated[object, Depends(get_current_user)],
 ):
     """Verify a pending notification email override token."""
     try:
-        channel = notification_service.verify_email_override(request.token)
+        channel = notification_service.verify_email_override(request.token, owner_id=user.id)
     except NotificationConfigurationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

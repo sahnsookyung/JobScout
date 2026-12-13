@@ -103,7 +103,7 @@ class DefaultDeduplicationStrategy(DeduplicationStrategy):
     """
     
     # Event types that can be resent after interval
-    RESENDABLE_EVENTS = {'score_improved', 'status_changed'}
+    RESENDABLE_EVENTS = {'score_improved', 'status_changed', 'batch_complete'}
     
     def __init__(self, default_interval_hours: int = 24):
         self.default_interval_hours = default_interval_hours
@@ -188,7 +188,9 @@ class NotificationTrackerService:
         user_id: str,
         job_match_id: Optional[str],
         event_type: str,
-        channel_type: str
+        channel_type: str,
+        *,
+        tenant_id: Optional[str] = None,
     ) -> str:
         """
         Generate deduplication hash for an event.
@@ -198,6 +200,8 @@ class NotificationTrackerService:
         to maintain backward compatibility with existing stored records.
         """
         key = f"{user_id}:{job_match_id}:{event_type}:{channel_type}"
+        if tenant_id is not None:
+            key += f":tenant:{tenant_id}"
         return hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]
     
     def generate_content_hash(
@@ -207,6 +211,11 @@ class NotificationTrackerService:
         metadata: Optional[Dict[str, Any]] = None
     ) -> str:
         """Generate hash of notification content."""
+        # Worker diagnostics and task IDs are not part of the delivered content.
+        metadata = {
+            key: value for key, value in (metadata or {}).items()
+            if key not in {"task_id", "settings_revision", "resolved_recipient_masked"}
+        }
         content = {
             'subject': subject,
             'body': body[:500],  # First 500 chars to avoid huge hashes
@@ -240,13 +249,18 @@ class NotificationTrackerService:
         Returns:
             True if notification should be sent, False if duplicate
         """
-        dedup_hash = self.generate_dedup_hash(user_id, job_match_id, event_type, channel_type)
+        dedup_hash = self.generate_dedup_hash(
+            user_id, job_match_id, event_type, channel_type,
+            tenant_id=(metadata or {}).get("tenant_id"),
+        )
         
         # Check for existing notification
         existing = self._get_existing_notification(dedup_hash)
         
         if not existing:
             logger.info(f"No previous notification found for hash {dedup_hash}")
+            return True
+        if existing.sent_successfully is False:
             return True
         
         # Build event object
@@ -297,9 +311,21 @@ class NotificationTrackerService:
         allow_resend: bool = True, # Whether to allow future resends
         commit: bool = True
     ) -> NotificationTracker:
-        dedup_hash = self.generate_dedup_hash(user_id, job_match_id, event_type, channel_type)
+        dedup_hash = self.generate_dedup_hash(
+            user_id, job_match_id, event_type, channel_type,
+            tenant_id=(metadata or {}).get("tenant_id"),
+        )
         content_hash = self.generate_content_hash(subject, body, metadata)
         stored_recipient = _masked_recipient_for_storage(channel_type, recipient)
+        if event_type == "email_override_verification":
+            # Keep verification links out of both successful and failed history.
+            body = None
+            metadata = {
+                key: value for key, value in (metadata or {}).items()
+                if key in {"tenant_id", "delivery_state", "retry_state", "queue"}
+            }
+            if error_message:
+                error_message = "Email verification delivery failed"
         
         # Check if record exists
         existing = self._get_existing_notification(dedup_hash)
@@ -310,6 +336,9 @@ class NotificationTrackerService:
             existing.send_count += 1
             existing.content_hash = content_hash
             existing.event_data = metadata or {}
+            existing.subject = subject
+            existing.body = body
+            existing.allow_resend = allow_resend
             existing.recipient = stored_recipient
             existing.sent_successfully = success
             existing.failure_class = failure_class  # None on success — intentionally clears prior failure

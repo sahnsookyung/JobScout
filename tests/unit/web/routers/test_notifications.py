@@ -282,6 +282,7 @@ class TestNotificationsRouter:
         assert response.json()[0]["recipient_masked"] == "***@example.com"
         mock_notification_service.list_deliveries.assert_called_once()
         assert mock_notification_service.list_deliveries.call_args.kwargs == {
+            "tenant_id": None,
             "channel_type": "email",
             "event_type": "manual_send",
             "status": "sent",
@@ -487,7 +488,9 @@ class TestNotificationsRouter:
 
         assert response.status_code == 200
         assert response.json()["message"] == "Email override verified"
-        mock_notification_service.verify_email_override.assert_called_once_with("very-secret-token")
+        mock_notification_service.verify_email_override.assert_called_once_with(
+            "very-secret-token", owner_id="user-123",
+        )
 
     def test_create_email_override_invalid_address_returns_400(self, client, mock_notification_service):
         from notification.exceptions import NotificationConfigurationError

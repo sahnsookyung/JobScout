@@ -203,7 +203,9 @@ class TestSendNotifications:
         )
 
         assert count == 0
-        mock_load.assert_called_once_with("run-1", tier="all")
+        mock_load.assert_called_once_with(
+            "run-1", delivery_plan=mock_plan.return_value, resume_fingerprint="fp", tier="all",
+        )
 
     @patch("notification.orchestrator._load_persisted_notification_matches")
     @patch("notification.orchestrator._send_match_notification")
@@ -285,7 +287,7 @@ class TestPersistedNotificationHelpers:
     @patch("notification.orchestrator.job_uow")
     def test_send_match_notification_returns_false_when_record_missing(self, mock_uow):
         repo = MagicMock()
-        repo.match.get_match_by_id.return_value = None
+        repo.db.execute.return_value.scalar_one_or_none.return_value = None
         mock_uow.return_value = _uow(repo)
 
         assert _send_match_notification(
@@ -298,7 +300,7 @@ class TestPersistedNotificationHelpers:
     @patch("notification.orchestrator.job_uow")
     def test_send_match_notification_skips_hidden_or_inactive_match(self, mock_uow):
         repo = MagicMock()
-        repo.match.get_match_by_id.return_value = SimpleNamespace(
+        repo.db.execute.return_value.scalar_one_or_none.return_value = SimpleNamespace(
             id="m1",
             status="active",
             is_hidden=True,
@@ -315,7 +317,7 @@ class TestPersistedNotificationHelpers:
     @patch("notification.orchestrator.job_uow")
     def test_send_match_notification_skips_already_notified_match(self, mock_uow):
         repo = MagicMock()
-        repo.match.get_match_by_id.return_value = SimpleNamespace(
+        repo.db.execute.return_value.scalar_one_or_none.return_value = SimpleNamespace(
             id="m1",
             status="active",
             is_hidden=False,
@@ -336,7 +338,7 @@ class TestPersistedNotificationHelpers:
         mock_uow,
     ):
         repo = MagicMock()
-        repo.match_selection.get_items_for_run.return_value = [
+        repo.db.execute.return_value = [
             SimpleNamespace(
                 job_match_id="m1",
                 fit_score_at_selection=80.0,
@@ -354,7 +356,9 @@ class TestPersistedNotificationHelpers:
         ]
         mock_uow.return_value = _uow(repo)
 
-        result = _load_persisted_notification_matches("run-1")
+        result = _load_persisted_notification_matches(
+            "run-1", delivery_plan=_delivery_plan(), resume_fingerprint="fp",
+        )
 
         assert [candidate.id for candidate in result] == ["m1", "m2"]
         assert [candidate.alert_eligible for candidate in result] == [True, False]
@@ -374,7 +378,7 @@ class TestPersistedNotificationHelpers:
             job_post=SimpleNamespace(company_url_direct="https://example.com"),
         )
         repo = MagicMock()
-        repo.match.get_match_by_id.return_value = match_record
+        repo.db.execute.return_value.scalar_one_or_none.return_value = match_record
         mock_uow.return_value = _uow(repo)
         mock_build.return_value = {"subject": "hi"}
         ctx = _ctx()
@@ -405,7 +409,7 @@ class TestPersistedNotificationHelpers:
             job_post=SimpleNamespace(company_url_direct="https://example.com"),
         )
         repo = MagicMock()
-        repo.match.get_match_by_id.return_value = match_record
+        repo.db.execute.return_value.scalar_one_or_none.return_value = match_record
         mock_uow.return_value = _uow(repo)
         mock_build.return_value = {"subject": "hi"}
         ctx = _ctx()

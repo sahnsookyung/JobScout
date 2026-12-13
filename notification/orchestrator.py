@@ -11,7 +11,17 @@ from dataclasses import dataclass
 from typing import Any, List, Optional
 from uuid import UUID
 
-from database.models import User
+from sqlalchemy import select
+from sqlalchemy.orm import contains_eager
+
+from database.models import (
+    JobMatch,
+    JobPost,
+    MatchSelectionItem,
+    MatchSelectionRun,
+    User,
+)
+from database.repositories.match import match_visibility_clause
 from database.uow import job_uow
 from notification.message_builder import NotificationMessageBuilder
 from notification.models import NotificationDeliveryPlan
@@ -47,6 +57,7 @@ def _notification_setting_value(
 def _resolve_notification_plan(
     ctx,
     owner_id: Optional[str],
+    tenant_id: Optional[str] = None,
 ) -> Optional[NotificationDeliveryPlan]:
     """Resolve the notification recipient identity and enabled channels."""
     notification_config = ctx.config.notifications
@@ -62,6 +73,9 @@ def _resolve_notification_plan(
         resolved_user_id = None
 
     if resolved_user_id is None:
+        if owner_id is not None or tenant_id is not None:
+            logger.warning("Skipping notifications for an invalid matching identity")
+            return None
         enabled_channels = [
             name for name, cfg in notification_config.channels.items() if cfg.enabled
         ]
@@ -72,12 +86,14 @@ def _resolve_notification_plan(
 
     with job_uow() as repo:
         user = repo.db.get(User, resolved_user_id)
-        if user is None:
-            logger.warning("Skipping notifications because user %s was not found", user_id)
+        if user is None or not user.is_active:
+            logger.warning("Skipping notifications because the user is unavailable")
             return None
 
         settings_snapshot = ctx.notification_service.get_user_notification_snapshot(user)
-        enabled_channels = ctx.notification_service.get_enabled_channels_for_user(user)
+        enabled_channels = ctx.notification_service.get_enabled_channels_for_user(
+            user, snapshot=settings_snapshot,
+        )
 
     if not settings_snapshot.notifications_enabled:
         logger.info("Notifications disabled for user %s", user_id)
@@ -88,9 +104,10 @@ def _resolve_notification_plan(
         return None
 
     return NotificationDeliveryPlan(
-        user_id=str(user_id),
+        user_id=str(resolved_user_id),
         enabled_channels=enabled_channels,
         settings_snapshot=settings_snapshot,
+        tenant_id=str(tenant_id) if tenant_id is not None else None,
     )
 
 
@@ -117,13 +134,41 @@ def _alert_eligible_matches_for_plan(
 def _load_persisted_notification_matches(
     selection_run_id: str,
     *,
+    delivery_plan: NotificationDeliveryPlan,
+    resume_fingerprint: str,
     tier: Optional[str] = "primary",
 ) -> List:
-    """Load canonical persisted notification candidates for this run."""
-    with job_uow() as repo:
-        items = repo.match_selection.get_items_for_run(
-            selection_run_id, tier=tier
+    """Read only selection fields for the current run and its authorized matches."""
+    stmt = (
+        select(
+            MatchSelectionItem.job_match_id,
+            MatchSelectionItem.fit_score_at_selection,
+            MatchSelectionItem.preference_score_at_selection,
+            MatchSelectionItem.job_similarity_at_selection,
+            MatchSelectionItem.alert_eligible,
+            MatchSelectionItem.selection_tier,
+            MatchSelectionItem.excluded_reason,
         )
+        .join(MatchSelectionRun, MatchSelectionRun.id == MatchSelectionItem.selection_run_id)
+        .join(JobMatch, JobMatch.id == MatchSelectionItem.job_match_id)
+        .join(JobPost, JobPost.id == JobMatch.job_post_id)
+        .where(
+            MatchSelectionRun.id == selection_run_id,
+            MatchSelectionRun.owner_id == delivery_plan.selection_owner_id,
+            MatchSelectionRun.tenant_id == delivery_plan.tenant_id,
+            MatchSelectionRun.resume_fingerprint == resume_fingerprint,
+            MatchSelectionRun.lifecycle_status == "committed",
+            MatchSelectionRun.is_current.is_(True),
+            JobMatch.owner_id == MatchSelectionRun.owner_id,
+            JobMatch.resume_fingerprint == MatchSelectionRun.resume_fingerprint,
+            match_visibility_clause(delivery_plan.tenant_id),
+        )
+        .order_by(MatchSelectionItem.rank_position.asc())
+    )
+    if tier == "primary":
+        stmt = stmt.where(MatchSelectionItem.selection_tier == "primary")
+    with job_uow() as repo:
+        items = repo.db.execute(stmt)
         return [
             NotificationCandidate(
                 id=str(item.job_match_id),
@@ -178,7 +223,17 @@ def _send_match_notification(
     content = None
 
     with job_uow() as repo:
-        match_record = repo.match.get_match_by_id(match_id)
+        stmt = (
+            select(JobMatch)
+            .join(JobPost, JobPost.id == JobMatch.job_post_id)
+            .where(
+                JobMatch.id == match_id,
+                JobMatch.owner_id == delivery_plan.selection_owner_id,
+                match_visibility_clause(delivery_plan.tenant_id),
+            )
+            .options(contains_eager(JobMatch.job_post).defer(JobPost.summary_embedding))
+        )
+        match_record = repo.db.execute(stmt).scalar_one_or_none()
         if not match_record or not match_record.id:
             logger.warning("No match record found for match %s, skipping", match_id)
             return False
@@ -206,6 +261,7 @@ def _send_match_notification(
             content=content,
             channels=delivery_plan.enabled_channels,
             task_id=task_id,
+            tenant_id=delivery_plan.tenant_id,
         )
         if not any(results.values()):
             logger.warning(
@@ -234,6 +290,7 @@ def _send_batch_complete_notification(
         min_fit_for_alerts=min_fit_for_alerts,
         channels=delivery_plan.enabled_channels,
         task_id=task_id,
+        tenant_id=delivery_plan.tenant_id,
     )
     return any(results.values())
 
@@ -277,6 +334,7 @@ def send_notifications(
     stop_event: threading.Event,
     selection_run_id: Optional[str] = None,
     owner_id: Optional[str] = None,
+    tenant_id: Optional[str] = None,
     task_id: Optional[str] = None,
 ) -> int:
     """Send notifications for the persisted active match set for this run."""
@@ -297,7 +355,7 @@ def send_notifications(
     logger.info("=== MATCHING STEP 3: Sending Notifications ===")
 
     try:
-        delivery_plan = _resolve_notification_plan(ctx, owner_id)
+        delivery_plan = _resolve_notification_plan(ctx, owner_id, tenant_id)
         if delivery_plan is None:
             return 0
 
@@ -308,7 +366,12 @@ def send_notifications(
             )
             return 0
 
-        persisted_matches = _load_persisted_notification_matches(selection_run_id, tier="all")
+        persisted_matches = _load_persisted_notification_matches(
+            selection_run_id,
+            delivery_plan=delivery_plan,
+            resume_fingerprint=resume_fingerprint,
+            tier="all",
+        )
         if not persisted_matches:
             logger.info(
                 "=== NOTIFICATION STEP: Skipped (no persisted selection items for resume %s) ===",
@@ -342,7 +405,7 @@ def send_notifications(
         )
         batch_count = 0
 
-        if _notification_setting_value(
+        if not stop_event.is_set() and _notification_setting_value(
             notification_config, delivery_plan.settings_snapshot, "notify_on_batch_complete",
         ):
             try:

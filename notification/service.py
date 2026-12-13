@@ -61,7 +61,7 @@ from notification.runtime_config import (
     REDIS_URL_DEFAULT,
     get_notification_runtime_config,
 )
-from notification.user_settings import UserNotificationSettingsService
+from notification.user_settings import NotificationSettingsSnapshot, UserNotificationSettingsService
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +120,21 @@ def _mark_settings_test_result(
         logger.debug("Failed to persist settings test status", exc_info=True)
 
 
+def _notification_queue_options(notification_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep recipients and message bodies out of RQ descriptions and retained jobs."""
+    verification = notification_data.get("event_type") == "email_override_verification"
+    sensitive = verification or bool(notification_data.get("recipient"))
+    options = {
+        "description": "JobScout notification delivery",
+        "job_timeout": "5m",
+        "result_ttl": 0 if sensitive else 86400,
+        "failure_ttl": 1 if sensitive else 604800,
+    }
+    if verification:
+        options["ttl"] = 86400
+    return options
+
+
 def _reschedule_notification(
     notification_data: Dict[str, Any],
     delay_seconds: int,
@@ -137,9 +152,7 @@ def _reschedule_notification(
             timedelta(seconds=delay_seconds),
             process_notification_task,
             notification_data,
-            job_timeout='5m',
-            result_ttl=86400,
-            failure_ttl=604800,
+            **_notification_queue_options(notification_data),
         )
     except Exception as exc:
         logger.exception(
@@ -351,7 +364,7 @@ class NotificationService:
                 explicit_recipient=recipient,
             )
         metadata_payload = dict(metadata or {})
-        metadata_payload.setdefault("user_id", user_id)
+        metadata_payload["user_id"] = user_id
         metadata_payload.setdefault("base_url", self.base_url)
         include_matches_url = (
             job_match_id is not None
@@ -411,8 +424,7 @@ class NotificationService:
                 job = self.queue.enqueue(
                     process_notification_task,
                     notification_data,
-                    job_timeout='5m',
-                    result_ttl=86400,
+                    **_notification_queue_options(notification_data),
                 )
                 notification_id = job.id
                 logger.info(f"Queued notification as job {job.id}")
@@ -423,11 +435,13 @@ class NotificationService:
                     return None
                 logger.warning("Falling back to synchronous notification send outside production")
                 notification_id = process_notification_task(notification_data)
+        elif self._use_async_queue and not _sync_notification_fallback_enabled():
+            self._record_enqueue_failure(notification_data)
+            return None
         else:
-            # Process synchronously
             notification_id = process_notification_task(notification_data)
         
-        return notification_id
+        return None if notification_data.get("_delivery_failed") else notification_id
 
     def _record_enqueue_failure(self, notification_data: Dict[str, Any]) -> None:
         """Persist queue enqueue failures so operational diagnostics survive restarts."""
@@ -467,9 +481,12 @@ class NotificationService:
                 )
             return UserNotificationSettingsService(session).get_settings_snapshot(fresh_user)
 
-    def get_enabled_channels_for_user(self, user) -> list[str]:
+    def get_enabled_channels_for_user(
+        self, user: User, *, snapshot: Optional[NotificationSettingsSnapshot] = None,
+    ) -> list[str]:
         """Return channels that are enabled and deliverable for a user."""
-        snapshot = self.get_user_notification_snapshot(user)
+        if snapshot is None:
+            snapshot = self.get_user_notification_snapshot(user)
         if not snapshot.notifications_enabled:
             return []
         return [
@@ -490,6 +507,7 @@ class NotificationService:
         content: JobNotificationContent,
         channels: Optional[list] = None,
         task_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Optional[str]]:
         """
         Send notifications about a new job match to multiple channels.
@@ -516,7 +534,7 @@ class NotificationService:
             priority = NotificationPriority.LOW
 
         subject = f"🎯 {content.job.title} at {content.job.company}"
-        all_matches_url = self._matches_url()
+        all_matches_url = self._matches_url(tenant_id)
 
         results = {}
 
@@ -539,6 +557,8 @@ class NotificationService:
                 }
                 if task_id:
                     metadata['task_id'] = task_id
+                if tenant_id is not None:
+                    metadata["tenant_id"] = str(tenant_id)
 
                 notification_id = self.send_notification(
                     channel_type=channel,
@@ -569,13 +589,14 @@ class NotificationService:
         min_fit_for_alerts: int,
         channels: Optional[list] = None,
         task_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Optional[str]]:
         """Send batch completion notification."""
         if channels is None:
             channels = ['email']
 
         subject = f"✅ Job matching complete: {alert_eligible_matches} alert-eligible saved matches"
-        all_matches_url = self._matches_url()
+        all_matches_url = self._matches_url(tenant_id)
         body = f"""Your job matching batch is complete!
 
 Results Summary:
@@ -609,6 +630,7 @@ JobScout
                         'user_id': user_id,
                         'base_url': self.base_url,
                         'matches_url': all_matches_url,
+                        **({"tenant_id": str(tenant_id)} if tenant_id is not None else {}),
                     },
                     allow_resend=True,  # Allow daily batch notifications
                     resolve_user_settings=self._should_resolve_user_settings(user_id),
@@ -659,6 +681,8 @@ JobScout
     def get_queue_status(self) -> Dict[str, Any]:
         """Get queue status including failed job count from the DLQ."""
         if not self.async_mode:
+            if self._use_async_queue and not _sync_notification_fallback_enabled():
+                return {"status": "error", "error": "Notification queue unavailable"}
             return {'status': 'sync_mode', 'queue_length': 0}
 
         try:
@@ -669,8 +693,8 @@ JobScout
                 'failed_job_count': len(failed_registry),
                 'redis_connected': self.redis_conn.ping(),
             }
-        except Exception as e:
-            return {'status': 'error', 'error': str(e)}
+        except Exception:
+            return {'status': 'error', 'error': 'Notification queue unavailable'}
 
 
 def _handle_preflight_rate_limit(
@@ -976,6 +1000,9 @@ def _record_notification_failure(
     failure_class: str = "delivery_failed",
 ) -> None:
     """Record notification failure in database."""
+    # The RQ task returns a tracking ID on failure. A synchronous caller must
+    # distinguish this from an accepted notification before marking a match.
+    notification_data["_delivery_failed"] = True
     try:
         metadata = dict(notification_data.get('metadata', {}))
         with db_session_scope() as session:

@@ -884,7 +884,7 @@ class TestSendEmailOverrideErrorPaths:
 class TestVerifyAndClearEmailOverride:
     def _query_returns(self, db, channel):
         query = Mock()
-        query.filter.return_value.one_or_none.return_value = channel
+        query.filter.return_value.with_for_update.return_value.one_or_none.return_value = channel
         db.query.return_value = query
         return query
 
@@ -902,7 +902,7 @@ class TestVerifyAndClearEmailOverride:
         self._query_returns(db, channel)
         db.get.return_value = SimpleNamespace(id="user-123", email="account@example.com")
         wrapper, *_ = _build_wrapper(db=db, channel=channel)
-        result = wrapper.verify_email_override("raw-token")
+        result = wrapper.verify_email_override("raw-token", owner_id="user-123")
         assert channel.override_verified_at is not None
         assert channel.verification_token_hash is None
         assert channel.verification_token_expires_at is None
@@ -914,7 +914,7 @@ class TestVerifyAndClearEmailOverride:
         self._query_returns(db, None)
         wrapper, *_ = _build_wrapper(db=db, channel=None)
         with pytest.raises(NotificationConfigurationError, match="invalid"):
-            wrapper.verify_email_override("bad")
+            wrapper.verify_email_override("bad", owner_id="user-123")
 
     def test_verify_rejects_channel_without_override_address(self):
         db = Mock()
@@ -929,7 +929,7 @@ class TestVerifyAndClearEmailOverride:
         self._query_returns(db, channel)
         wrapper, *_ = _build_wrapper(db=db, channel=None)
         with pytest.raises(NotificationConfigurationError, match="invalid"):
-            wrapper.verify_email_override("raw")
+            wrapper.verify_email_override("raw", owner_id="user-123")
 
     def test_verify_rejects_expired_token(self):
         db = Mock()
@@ -945,7 +945,7 @@ class TestVerifyAndClearEmailOverride:
         self._query_returns(db, channel)
         wrapper, *_ = _build_wrapper(db=db, channel=None)
         with pytest.raises(NotificationConfigurationError, match="expired"):
-            wrapper.verify_email_override("raw")
+            wrapper.verify_email_override("raw", owner_id="user-123")
 
     def test_verify_raises_when_user_missing(self):
         db = Mock()
@@ -962,7 +962,7 @@ class TestVerifyAndClearEmailOverride:
         db.get.return_value = None
         wrapper, *_ = _build_wrapper(db=db, channel=None)
         with pytest.raises(NotificationConfigurationError, match="user does not exist"):
-            wrapper.verify_email_override("raw")
+            wrapper.verify_email_override("raw", owner_id="user-123")
 
     def test_clear_resets_override_and_returns_snapshot(self):
         db = Mock()

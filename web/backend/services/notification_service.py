@@ -6,14 +6,17 @@ import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+from uuid import UUID
+
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from core.metrics import record_email_event
-from database.models import NotificationTracker, User, UserNotificationChannel
+from database.models import JobMatch, JobPost, NotificationTracker, User, UserNotificationChannel
+from database.repositories.match import match_visibility_clause
 from notification import NotificationService, NotificationPriority
-from notification.exceptions import NotificationConfigurationError
+from notification.exceptions import NotificationConfigurationError, TransientNotificationError
 from notification.user_settings import (
     USER_FACING_CHANNELS,
     UserNotificationSettingsService,
@@ -180,6 +183,7 @@ class NotificationServiceWrapper:
         self,
         user,
         *,
+        tenant_id: Optional[UUID] = None,
         channel_type: str | None = None,
         event_type: str | None = None,
         status: str | None = None,
@@ -187,7 +191,26 @@ class NotificationServiceWrapper:
         offset: int = 0,
     ) -> list[Dict[str, Any]]:
         """Return sanitized notification delivery history for a user."""
-        stmt = select(NotificationTracker).where(NotificationTracker.owner_id == user.id)
+        visible_match = (
+            select(JobMatch.id)
+            .join(JobPost, JobPost.id == JobMatch.job_post_id)
+            .where(
+                JobMatch.id == NotificationTracker.job_match_id,
+                JobMatch.owner_id == user.id,
+                match_visibility_clause(tenant_id),
+            ).exists()
+        )
+        event_tenant = NotificationTracker.event_data["tenant_id"].astext
+        stmt = select(NotificationTracker).where(
+            NotificationTracker.owner_id == user.id,
+            or_(NotificationTracker.job_match_id.is_(None), visible_match),
+            event_tenant.is_(None) if tenant_id is None else or_(
+                event_tenant == str(tenant_id),
+                # Older match alerts have no tenant metadata. Their linked
+                # match still has to pass the visibility check above.
+                event_tenant.is_(None) & NotificationTracker.job_match_id.is_not(None),
+            ),
+        )
         if channel_type:
             stmt = stmt.where(NotificationTracker.channel_type == channel_type.lower())
         if event_type:
@@ -270,6 +293,8 @@ class NotificationServiceWrapper:
             resolve_user_settings=True,
             require_enabled_delivery=False,
         )
+        if notification_id is None:
+            raise TransientNotificationError("Notification delivery unavailable")
         self.settings_service.mark_test_result(
             owner_id=user.id,
             channel_type=channel_type,
@@ -292,6 +317,7 @@ class NotificationServiceWrapper:
                 failure_class="email_override_same_as_account",
             )
 
+        self.repo.notification_settings.get_or_create_settings(user.id)
         channel = self.repo.notification_settings.get_or_create_channel(user.id, "email")
         now = datetime.now(timezone.utc)
         if channel.verification_sent_at is not None:
@@ -328,7 +354,7 @@ class NotificationServiceWrapper:
         }
 
         try:
-            self.notification_service.send_notification(
+            notification_id = self.notification_service.send_notification(
                 channel_type="email",
                 recipient=normalized,
                 subject="Verify your JobScout notification email",
@@ -343,6 +369,8 @@ class NotificationServiceWrapper:
                 allow_resend=True,
                 skip_dedup=True,
             )
+            if notification_id is None:
+                raise TransientNotificationError("Verification email delivery unavailable")
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -352,11 +380,16 @@ class NotificationServiceWrapper:
             self.settings_service.get_settings_snapshot(user)
         )["channels"]["email"]
 
-    def verify_email_override(self, token: str) -> Dict[str, Any]:
+    def verify_email_override(self, token: str, *, owner_id: UUID) -> Dict[str, Any]:
         token_hash = self._hash_token(token.strip())
         channel = (
             self.db.query(UserNotificationChannel)
-            .filter(UserNotificationChannel.verification_token_hash == token_hash)
+            .filter(
+                UserNotificationChannel.owner_id == owner_id,
+                UserNotificationChannel.channel_type == "email",
+                UserNotificationChannel.verification_token_hash == token_hash,
+            )
+            .with_for_update()
             .one_or_none()
         )
         if channel is None or not channel.override_address:
@@ -373,18 +406,18 @@ class NotificationServiceWrapper:
                 failure_class="verification_expired",
             )
 
+        user = self.db.get(User, owner_id)
+        if user is None:
+            raise NotificationConfigurationError(
+                "Notification user does not exist",
+                failure_class="user_missing",
+            )
         channel.override_verified_at = now
         channel.verification_token_hash = None
         channel.verification_token_expires_at = None
         channel.masked_recipient = None
         self.db.commit()
         record_email_event("verified")
-        user = self.db.get(User, channel.owner_id)
-        if user is None:
-            raise NotificationConfigurationError(
-                "Notification user does not exist",
-                failure_class="user_missing",
-            )
         return self._snapshot_to_response(
             self.settings_service.get_settings_snapshot(user)
         )["channels"]["email"]
