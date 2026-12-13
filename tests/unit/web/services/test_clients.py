@@ -511,6 +511,12 @@ class TestOrchestratorClient:
             )
             assert result["task_id"] == "process-jobs-abc123"
 
+            client.start_process_imported_jobs_pipeline(owner_id="user", tenant_id="workspace")
+            mock_post.assert_called_with(
+                "/orchestrate/pipelines/process-imported-jobs",
+                json={"owner_id": "user", "tenant_id": "workspace"},
+            )
+
     def test_get_task_status(self):
         """Test get_task_status method."""
         client = OrchestratorClient("http://orchestrator:8084")

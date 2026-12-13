@@ -226,6 +226,12 @@ class TestPipelineRoutes(unittest.TestCase):
         mock_get_redis,
         mock_set_task_state,
     ):
+        from web.backend.routers.pipeline import get_tenant_context
+
+        tenant_id = UUID("00000000-0000-0000-0000-000000000012")
+        self.app.dependency_overrides[get_tenant_context] = lambda: SimpleNamespace(
+            tenant_id=tenant_id,
+        )
         redis = MagicMock()
         redis.get.return_value = None
         mock_get_redis.return_value = redis
@@ -243,11 +249,14 @@ class TestPipelineRoutes(unittest.TestCase):
         data = response.json()
         self.assertTrue(data["success"])
         self.assertEqual(data["task_id"], "process-jobs-abc123")
-        mock_orchestrator.start_process_imported_jobs_pipeline.assert_called_once()
+        mock_orchestrator.start_process_imported_jobs_pipeline.assert_called_once_with(
+            owner_id="00000000-0000-0000-0000-000000000001", tenant_id=str(tenant_id),
+        )
         redis.set.assert_called_once()
         mock_set_task_state.assert_called_once()
         state = mock_set_task_state.call_args.args[1]
         self.assertEqual(state["task_type"], "job_processing")
+        self.assertEqual(state["tenant_id"], str(tenant_id))
         self.assertEqual(state["owner_id"], "00000000-0000-0000-0000-000000000001")
 
     @patch("web.backend.routers.pipeline.get_external_seed_fetcher_status")

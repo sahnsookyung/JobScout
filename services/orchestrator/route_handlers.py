@@ -7,9 +7,12 @@ gradually while route registration no longer binds directly to ``main.py``.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
+from uuid import UUID
 
 from fastapi import Body, Depends, Request
+
+from database.database import worker_database_context
 
 _main_module: Any | None = None
 
@@ -46,8 +49,14 @@ async def orchestrate_stage(
 async def orchestrate_scrape_extract_embed_pipeline(request: Request):
     return await _main().orchestrate_scrape_extract_embed_pipeline(request)
 
-async def orchestrate_process_imported_jobs_pipeline(request: Request):
-    return await _main().orchestrate_process_imported_jobs_pipeline(request)
+async def orchestrate_process_imported_jobs_pipeline(
+    request: Request,
+    owner_id: Annotated[Optional[UUID], Body(embed=True)] = None,
+    tenant_id: Annotated[Optional[UUID], Body(embed=True)] = None,
+) -> Any:
+    # The managed task inherits the internal caller's validated workspace.
+    with worker_database_context(user_id=owner_id, tenant_id=tenant_id):
+        return await _main().orchestrate_process_imported_jobs_pipeline(request)
 
 async def get_task_status(task_id: str, request: Request):
     return await _main().get_task_status(task_id, request)

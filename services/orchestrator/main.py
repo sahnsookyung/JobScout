@@ -425,6 +425,9 @@ class ScrapeResponse(BaseModel):
 class OrchestrationState:
     """Tracks the state of an orchestration task with Redis persistence."""
 
+    owner_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+
     def __init__(self, task_id: str) -> None:
         self.task_id = task_id
         self.status = "pending"
@@ -449,6 +452,8 @@ class OrchestrationState:
         try:
             data = await asyncio.to_thread(get_task_state, self.task_id)
             if data:
+                self.owner_id = data.get("owner_id")
+                self.tenant_id = data.get("tenant_id")
                 self.status = data.get("status", "pending")
                 self.task_type = data.get("task_type")
                 self.current_stage = data.get("current_stage")
@@ -468,6 +473,8 @@ class OrchestrationState:
                 self.task_id,
                 {
                     "task_id": self.task_id,
+                    "owner_id": self.owner_id,
+                    "tenant_id": self.tenant_id,
                     "status": self.status,
                     "task_type": self.task_type,
                     "current_stage": self.current_stage,

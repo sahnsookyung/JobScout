@@ -24,6 +24,7 @@ from core.redis_streams import (
     enqueue_job,
 )
 from core.scraper.jobspy_client import JobSpyTaskError
+from database.database import current_database_tenant_id
 from services.orchestrator.batch_stage_queue import BatchStageQueueService
 from services.orchestrator.pipeline_runs import PipelineRunService
 
@@ -1236,6 +1237,9 @@ class ScrapePipelineService:
         run_embedding_fn: Optional[EmbeddingDrain] = None,
         enqueue_extraction_fn: Optional[ExtractionBackfill] = None,
     ) -> None:
+        # Batches operate on shared job data. Only the parent run is user-owned.
+        tenant_id = current_database_tenant_id()
+        scope = {"tenant_id": tenant_id} if tenant_id is not None else {}
         async with registry.lock:
             registry.active_task_ids.add(task_id)
 
@@ -1284,7 +1288,7 @@ class ScrapePipelineService:
                 ctx,
                 task_id=task_id,
                 limit=self.embedding_limit,
-                correlation=embedding_correlation,
+                correlation={**embedding_correlation, **scope},
             )
             state.result["embedded_count"] = embedded
             state.result["jobs_processed"] = embedded
@@ -1336,7 +1340,7 @@ class ScrapePipelineService:
                     task_id,
                     extraction_limit=self.extraction_limit,
                     embedding_limit=self.embedding_limit,
-                    correlation=extraction_correlation,
+                    correlation={**extraction_correlation, **scope},
                 )
                 state.result["extraction_enqueued"] = True
                 state.result["extraction_task_id"] = extraction_backfill["extraction_task_id"]

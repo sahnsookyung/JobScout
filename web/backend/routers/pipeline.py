@@ -2018,7 +2018,10 @@ def _start_imported_job_processing(user: object, *, tenant_id: Optional[object] 
     try:
         from web.backend.services.clients import orchestrator_client
 
-        result = orchestrator_client.start_process_imported_jobs_pipeline()
+        result = orchestrator_client.start_process_imported_jobs_pipeline(
+            owner_id=owner_key,
+            tenant_id=str(tenant_id) if tenant_id is not None else None,
+        )
     except Exception:
         logger.exception("Failed to start imported job processing pipeline")
         _raise_pipeline_error(

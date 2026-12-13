@@ -7,6 +7,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
+from database.database import current_database_tenant_id, current_database_user_id
+
 StateGetter = Callable[[Any, str], Awaitable[Any]]
 TaskStateReader = Callable[[str], dict[str, Any] | None]
 StateFactory = Callable[..., Awaitable[Any]]
@@ -103,6 +105,8 @@ class OrchestratorTaskStateService:
     ) -> Any:
         """Register and start a background task."""
         state = await self.state_getter(registry, task_id)
+        state.owner_id = current_database_user_id()
+        state.tenant_id = current_database_tenant_id()
         state.status = "queued"
         state.task_type = task_type
         state.current_stage = current_stage
@@ -114,6 +118,8 @@ class OrchestratorTaskStateService:
                 pipeline_runs.start_run,
                 task_id=task_id,
                 run_type=task_type,
+                owner_id=state.owner_id,
+                tenant_id=state.tenant_id,
                 current_stage=current_stage,
                 metadata=state.result,
             )
