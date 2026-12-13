@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from core.embedding_contract import current_embedding_space
+from database.database import RLS_TENANT_INFO_KEY, RLS_USER_INFO_KEY, current_database_tenant_id
 from database.models import (
     JobMatch, JobPost, JobPostSource,
     JobRequirementUnit, JobRequirementUnitEmbedding,
@@ -74,6 +75,13 @@ TRUSTED_DESCRIPTION_INGEST_MODES = frozenset(
 
 
 class JobPostRepository(BaseRepository):
+    def _batch_tenant_id(self) -> Optional[Any]:
+        """Use the same identity pair as the transaction's RLS context."""
+        info = getattr(self.db, "info", None)
+        if isinstance(info, dict) and (RLS_TENANT_INFO_KEY in info or RLS_USER_INFO_KEY in info):
+            return info.get(RLS_TENANT_INFO_KEY)
+        return current_database_tenant_id()
+
     @staticmethod
     def _compute_next_retry_at(attempts: int, schedule: List[int]) -> datetime:
         delay_seconds = schedule[min(max(attempts - 1, 0), len(schedule) - 1)]
@@ -91,6 +99,7 @@ class JobPostRepository(BaseRepository):
             select(JobPost)
             .join(JobPostSource, JobPostSource.job_post_id == JobPost.id)
             .where(
+                JobPost.tenant_id == tenant_id,
                 JobPostSource.site == site_name,
                 JobPostSource.job_url == job_url,
                 JobPostSource.tenant_id.is_(None) if tenant_id is None else JobPostSource.tenant_id == tenant_id,
@@ -467,6 +476,7 @@ class JobPostRepository(BaseRepository):
         limit: int,
         include_queued: bool,
         include_stale_queued: bool = False,
+        all_tenants: bool = False,
     ):
         now = datetime.now(timezone.utc)
         stale_cutoff = now - timedelta(minutes=STAGE_IN_PROGRESS_STALE_MINUTES)
@@ -503,16 +513,21 @@ class JobPostRepository(BaseRepository):
             JobPost.description.isnot(None),
             or_(*queueable_conditions),
         ).limit(limit)
+        if not all_tenants:
+            stmt = stmt.where(JobPost.tenant_id == self._batch_tenant_id())
         return stmt
 
     def get_unextracted_jobs(self, limit: int = 100) -> List[JobPost]:
         stmt = self._unextracted_jobs_stmt(limit=limit, include_queued=True)
         return self.db.execute(stmt).scalars().all()
 
-    def claim_unextracted_jobs_for_queue(self, limit: int = 100) -> List[JobPost]:
+    def claim_unextracted_jobs_for_queue(
+        self, limit: int = 100, *, all_tenants: bool = False,
+    ) -> List[JobPost]:
         stmt = self._unextracted_jobs_stmt(
             limit=limit,
             include_queued=False,
+            all_tenants=all_tenants,
             include_stale_queued=True,
         ).with_for_update(skip_locked=True)
         jobs = self.db.execute(stmt).scalars().all()
@@ -573,6 +588,7 @@ class JobPostRepository(BaseRepository):
         job_ids: List[Any],
         *,
         limit: int = 100,
+        all_tenants: bool = False,
     ) -> List[JobPost]:
         if not job_ids:
             return []
@@ -580,6 +596,7 @@ class JobPostRepository(BaseRepository):
             self._unextracted_jobs_stmt(
                 limit=limit,
                 include_queued=False,
+                all_tenants=all_tenants,
                 include_stale_queued=True,
             )
             .where(JobPost.id.in_(job_ids))
@@ -881,6 +898,7 @@ class JobPostRepository(BaseRepository):
         limit: int,
         include_queued: bool,
         include_stale_queued: bool = False,
+        all_tenants: bool = False,
     ):
         now = datetime.now(timezone.utc)
         stale_cutoff = now - timedelta(minutes=STAGE_IN_PROGRESS_STALE_MINUTES)
@@ -920,16 +938,25 @@ class JobPostRepository(BaseRepository):
                 JobPost.embedding_status == "succeeded",
             )),
         ).limit(limit)
+        if not all_tenants:
+            stmt = stmt.where(JobPost.tenant_id == self._batch_tenant_id())
         return stmt
 
     def get_unembedded_jobs(self, limit: int = 100) -> List[JobPost]:
-        stmt = self._unembedded_jobs_stmt(limit=limit, include_queued=True)
+        stmt = (
+            self._unembedded_jobs_stmt(limit=limit, include_queued=True)
+            .options(selectinload(JobPost.requirements), selectinload(JobPost.benefits))
+            .with_for_update(skip_locked=True)
+        )
         return self.db.execute(stmt).scalars().all()
 
-    def claim_unembedded_jobs_for_queue(self, limit: int = 100) -> List[JobPost]:
+    def claim_unembedded_jobs_for_queue(
+        self, limit: int = 100, *, all_tenants: bool = False,
+    ) -> List[JobPost]:
         stmt = self._unembedded_jobs_stmt(
             limit=limit,
             include_queued=False,
+            all_tenants=all_tenants,
             include_stale_queued=True,
         ).with_for_update(skip_locked=True)
         jobs = self.db.execute(stmt).scalars().all()
@@ -950,10 +977,17 @@ class JobPostRepository(BaseRepository):
         return jobs
 
     def get_unembedded_requirements(self, limit: int = 1000) -> List[JobRequirementUnit]:
-        stmt = select(JobRequirementUnit).outerjoin(JobRequirementUnitEmbedding).where(
-            or_(JobRequirementUnitEmbedding.job_requirement_unit_id.is_(None),
-                JobRequirementUnitEmbedding.embedding_space != current_embedding_space())
-        ).limit(limit)
+        stmt = (
+            select(JobRequirementUnit)
+            .join(JobPost, JobPost.id == JobRequirementUnit.job_post_id)
+            .outerjoin(JobRequirementUnit.embedding_row)
+            .where(
+                JobPost.tenant_id == self._batch_tenant_id(),
+                or_(JobRequirementUnitEmbedding.job_requirement_unit_id.is_(None),
+                    JobRequirementUnitEmbedding.embedding_space != current_embedding_space()),
+            )
+            .limit(limit)
+        )
         return self.db.execute(stmt).scalars().all()
 
     def get_requirement_by_id(self, req_id: Any) -> Optional[JobRequirementUnit]:
@@ -1176,6 +1210,7 @@ class JobPostRepository(BaseRepository):
         *,
         limit: int,
         tenant_id: Any | None = None,
+        all_tenants: bool = False,
         include_stale_in_progress: bool = True,
     ):
         now = datetime.now(timezone.utc)
@@ -1216,7 +1251,7 @@ class JobPostRepository(BaseRepository):
             )
             .limit(limit)
         )
-        if tenant_id is not None:
+        if not all_tenants:
             stmt = stmt.where(JobPost.tenant_id == tenant_id)
         return stmt
 
@@ -1226,11 +1261,13 @@ class JobPostRepository(BaseRepository):
         limit: int = 50,
         run_id: str,
         tenant_id: Any | None = None,
+        all_tenants: bool = False,
     ) -> List[JobPost]:
         """Claim active missing-description jobs for a bounded recovery page."""
         stmt = self._description_recovery_jobs_stmt(
             limit=limit,
             tenant_id=tenant_id,
+            all_tenants=all_tenants,
             include_stale_in_progress=True,
         ).with_for_update(skip_locked=True)
         jobs = self.db.execute(stmt).scalars().all()

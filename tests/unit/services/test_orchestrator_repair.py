@@ -58,10 +58,10 @@ def test_repair_claims_jobs_before_enqueueing_batches():
     job_post_repo = Mock()
     job_post_repo.claim_unextracted_jobs_for_queue.return_value = [
         SimpleNamespace(id="extract-1"),
-        SimpleNamespace(id="extract-2"),
+        SimpleNamespace(id="extract-2", tenant_id="workspace"),
     ]
     job_post_repo.claim_unembedded_jobs_for_queue.return_value = [
-        SimpleNamespace(id="embed-1"),
+        SimpleNamespace(id="embed-1", tenant_id="workspace"),
     ]
     repo = SimpleNamespace(
         job_post=job_post_repo,
@@ -90,11 +90,16 @@ def test_repair_claims_jobs_before_enqueueing_batches():
     repo.claim_missing_description_recovery_jobs.assert_called_once_with(
         limit=50,
         run_id="repair-1",
+        all_tenants=True,
     )
     recover_descriptions.assert_called_once_with(repo, [], run_id="repair-1")
-    job_post_repo.claim_unextracted_jobs_for_queue.assert_called_once_with(limit=10)
-    job_post_repo.claim_unembedded_jobs_for_queue.assert_called_once_with(limit=5)
-    assert enqueue_job.call_count == 2
+    job_post_repo.claim_unextracted_jobs_for_queue.assert_called_once_with(limit=10, all_tenants=True)
+    job_post_repo.claim_unembedded_jobs_for_queue.assert_called_once_with(limit=5, all_tenants=True)
+    assert enqueue_job.call_count == 3
+    batches = [call.args[1] for call in enqueue_job.call_args_list]
+    assert [batch.get("tenant_id") for batch in batches] == [None, "workspace", "workspace"]
+    assert [batch.get("job_ids") for batch in batches] == [["extract-1"], ["extract-2"], None]
+    assert len({batch["task_id"] for batch in batches}) == 3
     for call in enqueue_job.call_args_list:
         payload = call.args[1]
         assert payload["pipeline_run_id"] == "repair-run-1"
@@ -147,6 +152,7 @@ def test_repair_enqueues_recovered_jobs_with_targeted_extraction_payload():
     job_post_repo.claim_unextracted_jobs_by_ids_for_queue.assert_called_once_with(
         ["recovered-1", "recovered-2"],
         limit=50,
+        all_tenants=True,
     )
     enqueue_job.assert_called_once()
     payload = enqueue_job.call_args.args[1]

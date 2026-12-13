@@ -41,6 +41,7 @@ from core.redis_streams import (
     is_task_cancellation_requested,
     set_task_state,
 )
+from database.database import current_database_tenant_id
 from database.models import JobPost
 from database.repositories.embedding_contract import job_embeddings_ready_clause
 from database.uow import job_uow
@@ -195,8 +196,13 @@ def _maybe_enqueue_preparation_backfill(task_id: str, stats: dict) -> list[dict[
         batch_size = max(1, PREPARATION_BACKFILL_BATCH_SIZE)
         max_batches = max(1, PREPARATION_BACKFILL_MAX_BATCHES)
         redis_client = get_redis_client()
+        tenant_id = current_database_tenant_id()
+        scope = {"tenant_id": tenant_id} if tenant_id is not None else {}
+        lock_key = PREPARATION_BACKFILL_LOCK_KEY
+        if tenant_id is not None:
+            lock_key = f"{lock_key}:{tenant_id}"
         if not redis_client.set(
-            PREPARATION_BACKFILL_LOCK_KEY,
+            lock_key,
             task_id,
             nx=True,
             ex=PREPARATION_BACKFILL_LOCK_TTL_SECONDS,
@@ -219,6 +225,7 @@ def _maybe_enqueue_preparation_backfill(task_id: str, stats: dict) -> list[dict[
                     STREAM_EXTRACTION_BATCH,
                     {
                         "task_id": f"{task_id}-prep-extract-{index + 1}",
+                        **scope,
                         "limit": limit,
                         "trigger": "matching_backfill",
                     },
@@ -235,6 +242,7 @@ def _maybe_enqueue_preparation_backfill(task_id: str, stats: dict) -> list[dict[
                     STREAM_EMBEDDINGS_BATCH,
                     {
                         "task_id": f"{task_id}-prep-embed-{index + 1}",
+                        **scope,
                         "limit": limit,
                         "trigger": "matching_backfill",
                     },

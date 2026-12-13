@@ -268,11 +268,13 @@ class JobRepository:
         limit: int = 50,
         run_id: str,
         tenant_id: Optional[Any] = None,
+        all_tenants: bool = False,
     ) -> List[JobPost]:
         return self.job_post.claim_missing_description_recovery_jobs(
             limit=limit,
             run_id=run_id,
             tenant_id=tenant_id,
+            all_tenants=all_tenants,
         )
 
     def queue_description_recovery_for_job(self, job: JobPost, *, run_id: str) -> None:

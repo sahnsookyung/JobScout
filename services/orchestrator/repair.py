@@ -145,6 +145,24 @@ def _enqueue_matching_repairs(task_id: str, correlation: Dict[str, str]) -> int:
     return queued
 
 
+def _repair_batches(jobs: list[Any], task_id: str, *, targeted: bool = False) -> list[dict[str, Any]]:
+    """Snapshot claimed rows before commit and publish one worker scope at a time."""
+    grouped: dict[Optional[str], list[str]] = {}
+    for job in jobs:
+        tenant = getattr(job, "tenant_id", None)
+        key = str(tenant) if tenant is not None else None
+        grouped.setdefault(key, []).append(str(job.id))
+    return [
+        {
+            "task_id": f"{task_id}-{tenant}" if tenant is not None else task_id,
+            "limit": len(ids),
+            **({"job_ids": ids} if targeted else {}),
+            **({"tenant_id": tenant} if tenant is not None else {}),
+        }
+        for tenant, ids in grouped.items()
+    ]
+
+
 def run_stuck_job_repair(
     *,
     task_id: str,
@@ -168,6 +186,7 @@ def run_stuck_job_repair(
             description_recovery_jobs = repo.claim_missing_description_recovery_jobs(
                 limit=description_recovery_limit,
                 run_id=task_id,
+                all_tenants=True,
             )
             description_recovery_stats = recover_missing_description_jobs(
                 repo,
@@ -181,12 +200,20 @@ def run_stuck_job_repair(
                 repo.job_post.claim_unextracted_jobs_by_ids_for_queue(
                     recovered_job_ids,
                     limit=description_recovery_limit,
+                    all_tenants=True,
                 )
                 if recovered_job_ids
                 else []
             )
-            extraction_jobs = repo.job_post.claim_unextracted_jobs_for_queue(limit=extraction_limit)
-            embedding_jobs = repo.job_post.claim_unembedded_jobs_for_queue(limit=embedding_limit)
+            extraction_jobs = repo.job_post.claim_unextracted_jobs_for_queue(
+                limit=extraction_limit, all_tenants=True,
+            )
+            embedding_jobs = repo.job_post.claim_unembedded_jobs_for_queue(
+                limit=embedding_limit, all_tenants=True,
+            )
+            recovered = _repair_batches(recovered_extraction_jobs, f"{task_id}-extract-recovered", targeted=True)
+            extraction = _repair_batches(extraction_jobs, f"{task_id}-extract", targeted=True)
+            embedding = _repair_batches(embedding_jobs, f"{task_id}-embed")
 
         enqueued = {
             "description_recovery_queued": int(description_recovery_stats.get("claimed", 0)),
@@ -227,45 +254,24 @@ def run_stuck_job_repair(
                 enqueued["description_recovery_queued"],
             )
 
-        if recovered_extraction_jobs:
-            recovered_ids = [str(job.id) for job in recovered_extraction_jobs]
+        for batch in recovered:
             enqueue_job(
                 STREAM_EXTRACTION_BATCH,
-                {
-                    "task_id": f"{task_id}-extract-recovered",
-                    "limit": len(recovered_ids),
-                    "job_ids": recovered_ids,
-                    "description_recovery_run_id": task_id,
-                    **correlation,
-                },
+                {**batch, "description_recovery_run_id": task_id, **correlation},
             )
-            enqueued["extraction_queued"] += len(recovered_ids)
-            enqueued["description_recovery_extraction_queued"] = len(recovered_ids)
-            record_jobs_extraction_queued(len(recovered_ids))
+            enqueued["extraction_queued"] += batch["limit"]
+            enqueued["description_recovery_extraction_queued"] += batch["limit"]
+            record_jobs_extraction_queued(batch["limit"])
 
-        if extraction_jobs:
-            enqueue_job(
-                STREAM_EXTRACTION_BATCH,
-                {
-                    "task_id": f"{task_id}-extract",
-                    "limit": min(len(extraction_jobs), extraction_limit),
-                    **correlation,
-                },
-            )
-            enqueued["extraction_queued"] += len(extraction_jobs)
-            record_jobs_extraction_queued(len(extraction_jobs))
+        for batch in extraction:
+            enqueue_job(STREAM_EXTRACTION_BATCH, {**batch, **correlation})
+            enqueued["extraction_queued"] += batch["limit"]
+            record_jobs_extraction_queued(batch["limit"])
 
-        if embedding_jobs:
-            enqueue_job(
-                STREAM_EMBEDDINGS_BATCH,
-                {
-                    "task_id": f"{task_id}-embed",
-                    "limit": min(len(embedding_jobs), embedding_limit),
-                    **correlation,
-                },
-            )
-            enqueued["embedding_queued"] = len(embedding_jobs)
-            record_jobs_embedding_queued(len(embedding_jobs))
+        for batch in embedding:
+            enqueue_job(STREAM_EMBEDDINGS_BATCH, {**batch, **correlation})
+            enqueued["embedding_queued"] += batch["limit"]
+            record_jobs_embedding_queued(batch["limit"])
 
         enqueued["matching_queued"] = _enqueue_matching_repairs(task_id, correlation)
         enqueued["ready_unmatched_count"] = enqueued["matching_queued"]
