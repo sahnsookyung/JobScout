@@ -81,6 +81,8 @@ def start_worker(*, burst: bool = False, queue_names: list[str] | None = None) -
 def check_readiness() -> None:
     try:
         status = check_llm_evaluation_queue_readiness()
+        if not status.get("ready"):
+            raise RuntimeError(status.get("error") or "LLM evaluation queue is unavailable")
     except Exception as exc:
         emit_oci_critical_event(
             "readiness_check",

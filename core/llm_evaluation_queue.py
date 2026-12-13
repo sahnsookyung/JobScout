@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from redis import Redis
-from rq import Queue, Retry, get_current_job
+from rq import Queue, Retry, Worker, get_current_job
 from rq.registry import DeferredJobRegistry, FailedJobRegistry, ScheduledJobRegistry, StartedJobRegistry
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -772,6 +772,10 @@ def _db_backlog_status() -> dict[str, int | None]:
     return stats
 
 
+def _recovery_sweep_job_ids() -> tuple[str, str]:
+    return LLM_RECOVERY_SWEEP_JOB_ID, f"{LLM_RECOVERY_SWEEP_JOB_ID}-next"
+
+
 def get_llm_evaluation_queue_status(queue: Queue | None = None) -> dict[str, int | str | None]:
     """Return bounded RQ registry depths for health checks and metrics."""
     q = queue or _queue()
@@ -783,6 +787,14 @@ def get_llm_evaluation_queue_status(queue: Queue | None = None) -> dict[str, int
         "scheduled": len(ScheduledJobRegistry(queue=q)),
         "failed": len(FailedJobRegistry(queue=q)),
     }
+    # Maintenance runs even with no reviews pending. Only inspect the two
+    # known timer IDs to keep the health check independent of backlog size.
+    for job_id in _recovery_sweep_job_ids():
+        job = q.fetch_job(job_id)
+        if job is not None:
+            state = job.get_status(refresh=False)
+            if state in _ACTIVE_RQ_STATUSES:
+                status[state] = max(0, status[state] - 1)
     try:
         status.update(_db_backlog_status())
     except Exception:
@@ -793,13 +805,21 @@ def get_llm_evaluation_queue_status(queue: Queue | None = None) -> dict[str, int
         logger.warning("Could not inspect LLM evaluation pause state", exc_info=True)
     return status
 
-def check_llm_evaluation_queue_readiness() -> dict[str, int | str | bool]:
-    """Ping Redis and return queue status for compose/Kubernetes health checks."""
+def check_llm_evaluation_queue_readiness() -> dict[str, int | str | bool | None]:
+    """Check the consumer and delayed jobs as well as Redis connectivity."""
     redis_conn = _redis_conn()
     redis_conn.ping()
-    status = get_llm_evaluation_queue_status(
-        Queue(LLM_EVALUATION_QUEUE, connection=redis_conn),
-    )
+    queue = Queue(LLM_EVALUATION_QUEUE, connection=redis_conn)
+    status = get_llm_evaluation_queue_status(queue)
+    if not Worker.all(queue=queue):
+        return {**status, "ready": False, "error": "No active review worker. Start the LLM evaluation worker."}
+    # RQ stores delayed jobs with Unix timestamps. An overdue recovery
+    # timer also signals a stalled scheduler when no reviews are waiting.
+    if redis_conn.zcount(ScheduledJobRegistry(queue=queue).key, "-inf", int(time.time()) - 120):
+        return {
+            **status, "ready": False,
+            "error": "Scheduled reviews are overdue. Check the LLM worker scheduler and Redis connection.",
+        }
     return {"ready": True, **status}
 
 
@@ -1088,7 +1108,7 @@ def schedule_llm_recovery_sweep(
     q = queue or (Queue(current.origin, connection=current.connection) if current else _queue())
     # RQ marks a job finished only after this function returns. Alternate two
     # stable IDs so the running sweep cannot be mistaken for its successor.
-    ids = (LLM_RECOVERY_SWEEP_JOB_ID, f"{LLM_RECOVERY_SWEEP_JOB_ID}-next")
+    ids = _recovery_sweep_job_ids()
     candidates = [job_id for job_id in ids if current is None or job_id != current.id]
     with q.connection.lock(f"jobscout:schedule:{ids[0]}", timeout=30, blocking_timeout=5):
         for job_id in candidates:

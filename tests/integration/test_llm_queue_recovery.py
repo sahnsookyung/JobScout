@@ -1,5 +1,6 @@
 """Run real RQ jobs against an isolated queue, without calling a provider."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator
 from unittest.mock import Mock
@@ -42,6 +43,37 @@ def _run_next(queue: Queue) -> None:
     registry.remove(job)
     queue.enqueue_job(job)
     SimpleWorker([queue], connection=queue.connection).work(burst=True)
+
+
+def test_readiness_checks_queue_specific_workers_and_overdue_timers(
+    review_queue: Queue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = review_queue.connection
+    monkeypatch.setattr(tasks, "LLM_EVALUATION_QUEUE", review_queue.name)
+    monkeypatch.setattr(tasks, "_db_backlog_status", lambda: {})
+    tasks.schedule_llm_recovery_sweep(queue=review_queue)
+    worker = SimpleWorker([review_queue], connection=redis)
+    unrelated = SimpleWorker([Queue(f"other-{uuid4()}", connection=redis)], connection=redis)
+    unrelated.register_birth()
+    try:
+        status = tasks.check_llm_evaluation_queue_readiness()
+        assert status["ready"] is False
+        assert "No active review worker" in status["error"]
+        worker.register_birth()
+        try:
+            status = tasks.check_llm_evaluation_queue_readiness()
+            assert status["ready"] is True
+            assert status["scheduled"] == 0
+            registry = review_queue.scheduled_job_registry
+            [timer] = registry.get_job_ids()
+            redis.zadd(registry.key, {timer: int(time.time()) - 180})
+            status = tasks.check_llm_evaluation_queue_readiness()
+            assert status["ready"] is False
+            assert "scheduler" in status["error"]
+        finally:
+            worker.register_death()
+    finally:
+        unrelated.register_death()
 
 
 def test_sweep_survives_multiple_cycles_and_concurrent_startup(

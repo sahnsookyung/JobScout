@@ -59,6 +59,17 @@ def test_check_readiness_logs_queue_status(caplog):
     assert "LLM evaluation worker readiness" in caplog.text
 
 
+def test_worker_probe_fails_if_redis_has_no_consumer() -> None:
+    with (
+        patch.object(llm_evaluation_worker, "check_llm_evaluation_queue_readiness",
+                     return_value={"ready": False, "error": "No active review worker"}),
+        patch.object(llm_evaluation_worker, "emit_oci_critical_event") as emit,
+        pytest.raises(RuntimeError, match="No active review worker"),
+    ):
+        llm_evaluation_worker.check_readiness()
+    emit.assert_called_once()
+
+
 def test_check_readiness_emits_only_failed_probe_and_reraises():
     with patch(
         "core.llm_evaluation_worker.check_llm_evaluation_queue_readiness",

@@ -613,6 +613,7 @@ def test_update_queue_metadata_replaces_json_objects_for_dirty_tracking():
 
 def test_check_readiness_pings_redis_and_reports_queue_status():
     redis_conn = Mock()
+    redis_conn.zcount.return_value = 0
     queue = Mock()
     status = {"queue": "llm_evaluations", "queued": 1, "started": 0}
 
@@ -628,9 +629,12 @@ def test_check_readiness_pings_redis_and_reports_queue_status():
     ) as queue_cls, patch(
         "core.llm_evaluation_queue.get_llm_evaluation_queue_status",
         return_value=status,
-    ) as queue_status:
+    ) as queue_status, patch(
+        "core.llm_evaluation_queue.Worker.all", return_value=[Mock()],
+    ) as workers, patch("core.llm_evaluation_queue.ScheduledJobRegistry"):
         result = llm_evaluation_queue.check_llm_evaluation_queue_readiness()
 
+    workers.assert_called_once_with(queue=queue)
     from_url.assert_called_once_with("redis://ready:6379/0")
     redis_conn.ping.assert_called_once_with()
     queue_cls.assert_called_once_with(
