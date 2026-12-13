@@ -223,7 +223,10 @@ def sanitized_provider_config(entry: LlmJudgeProviderRuntimeConfig) -> dict[str,
 
 
 def build_match_judge_provider(
-    config: LlmJudgeRuntimeConfig, *, single_attempt: bool = False,
+    config: LlmJudgeRuntimeConfig,
+    *,
+    single_attempt: bool = False,
+    enable_thinking: bool | None = None,
 ) -> LLMProvider | None:
     entries = configured_provider_entries(config)
     if not entries:
@@ -233,6 +236,8 @@ def build_match_judge_provider(
         runtime = runtime_config_from_provider_entry(entry)
         if single_attempt:
             runtime.retry_max_attempts = 1
+        if enable_thinking is not None:
+            runtime.enable_thinking = enable_thinking
         candidates.append(
             LLMProviderCandidate(
                 name=str(entry.name or entry.provider),

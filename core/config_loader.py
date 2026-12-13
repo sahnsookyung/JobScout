@@ -27,7 +27,8 @@ _VENDOR_HOSTS = {
 _HOST_PROVIDERS = {host: provider for provider, host in _VENDOR_HOSTS.items()}
 _VENDOR_KEY_PROVIDERS = {f"{provider.upper()}_API_KEY": provider for provider in _VENDOR_HOSTS}
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
-NVIDIA_RESUME_GENERATION_MODEL = "mistralai/mistral-large-4-1t-a52b"
+NVIDIA_NEMOTRON_35_SUPER_VL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_RESUME_GENERATION_MODEL = NVIDIA_NEMOTRON_35_SUPER_VL
 NVIDIA_MAX_OUTPUT_TOKENS = 32_768
 NVIDIA_RESUME_MAX_OUTPUT_TOKENS = NVIDIA_MAX_OUTPUT_TOKENS
 DEFAULT_LLM_MAX_OUTPUT_TOKENS = 4_096
@@ -602,7 +603,7 @@ class ResumeGenerationConfig(BaseModel):
     runtime: LlmJudgeProviderRuntimeConfig = Field(
         default_factory=_default_resume_generation_runtime
     )
-    prompt_version: str = "resume_tailoring_v3"
+    prompt_version: str = "resume_tailoring_v4"
     job_description_max_chars: int = 24_000
     requirements_max_count: int = 120
     max_source_claims: int = 160

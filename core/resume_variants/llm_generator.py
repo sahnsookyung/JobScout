@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.config_loader import (
+    NVIDIA_NEMOTRON_35_SUPER_VL,
     LlmJudgeRuntimeConfig,
     ResumeGenerationConfig,
 )
@@ -40,13 +41,18 @@ Grounding rules
 - Every number, percentage, currency amount, and duration in an output claim must occur
   in at least one cited source claim.
 - Experience and project rewrites may cite only claims from the same entry_id.
-- Skills may cite only skill claims. Do not add a job keyword unless it is present
-  in a skill source.
+- For skills, reorder only exact labels from claims with section "skills". Never
+  extract additional skill names from experience, projects or the summary.
+  If unsure, return an empty skills array to keep the verified skill list.
 
 Writing rules
-- Write a focused 2-4 sentence professional summary backed by the strongest relevant evidence.
-- Prefer specific outcomes, scope, ownership, and relevant tools over generic adjectives.
-- Rewrite bullets with concise action-and-impact language; do not inflate seniority or ownership.
+- Write one summary claim with two sentences. Lead with relevant skills from the
+  source summary, then highlight one specific result from experience or projects
+  that fits the target job. Cite the source_id of each fact in that claim.
+- Use exact phrases from the cited text. Shorten and reorder phrases for relevance
+  without introducing synonyms, changing attribution or merging unrelated outcomes.
+- Put the most relevant achievement first for each role. Retain measured outcomes
+  and remove repetition. Cite the matching source_id for each bullet and skill.
 - Keep experience chronological. Do not return employer, title, or date fields; the application
   preserves those protected facts itself.
 - Avoid first-person pronouns, keyword stuffing, objectives, references, and unsupported claims.
@@ -150,18 +156,31 @@ class _CatalogClaim:
     sources: list[dict[str, Any]]
 
 
+def resume_request_settings(model: str | None, timeout_seconds: int | None) -> tuple[int, bool | None]:
+    """Return the interactive timeout and optional reasoning flag for calls and probes."""
+    timeout = min(timeout_seconds or RESUME_TAILORING_TIMEOUT_SECONDS, RESUME_TAILORING_TIMEOUT_SECONDS)
+    # The hosted Super VL model can spend the entire interactive timeout reasoning.
+    return timeout, False if model == NVIDIA_NEMOTRON_35_SUPER_VL else None
+
+
 def build_resume_llm_generator(
     config: ResumeGenerationConfig,
 ) -> EvidenceGroundedResumeGenerator | None:
     """Build the configured resume generator, or None when it is unavailable."""
     if not config.enabled:
         return None
+    timeout, thinking = resume_request_settings(
+        config.runtime.model if config.runtime.provider == "nvidia" else None,
+        config.runtime.timeout_seconds,
+    )
     runtime = config.runtime.model_copy(update={
-        "timeout_seconds": min(config.runtime.timeout_seconds, RESUME_TAILORING_TIMEOUT_SECONDS),
+        "timeout_seconds": timeout,
         "rate_limit_max_wait_seconds": 0,
     })
     provider = build_match_judge_provider(
-        LlmJudgeRuntimeConfig(providers=[runtime]), single_attempt=True,
+        LlmJudgeRuntimeConfig(providers=[runtime]),
+        single_attempt=True,
+        enable_thinking=thinking,
     )
     if provider is None:
         return None
@@ -175,7 +194,7 @@ class EvidenceGroundedResumeGenerator:
         self.provider = provider
         self.config = config
         runtime = config.runtime
-        self.generation_mode = f"nvidia_mistral:{runtime.model}:prompt={config.prompt_version}"
+        self.generation_mode = f"{runtime.provider}:{runtime.model}:prompt={config.prompt_version}"
 
     def generate(
         self,

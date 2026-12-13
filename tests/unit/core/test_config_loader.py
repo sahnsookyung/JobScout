@@ -964,18 +964,18 @@ class TestConfigLoader(unittest.TestCase):
 
         self.assertEqual(config.matching.resume_generation.runtime.max_input_tokens, 50000)
 
-    def test_resume_generation_defaults_to_nvidia_mistral(self):
+    def test_resume_generation_defaults_to_nvidia_nemotron(self) -> None:
         with patch.dict(os.environ, {"NVIDIA_API_KEY": "nvidia-key"}, clear=True):
             config = ResumeGenerationConfig()
 
         self.assertTrue(config.enabled)
         self.assertEqual(config.runtime.provider, "nvidia")
         self.assertEqual(config.runtime.api_key, "nvidia-key")
-        self.assertEqual(config.runtime.model, "mistralai/mistral-large-4-1t-a52b")
+        self.assertEqual(config.runtime.model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(config.runtime.structured_output_mode, "json_schema")
         self.assertEqual(config.runtime.max_output_tokens, 32_768)
         self.assertEqual(config.runtime.max_input_tokens, 64_000)
-        self.assertEqual(config.prompt_version, "resume_tailoring_v3")
+        self.assertEqual(config.prompt_version, "resume_tailoring_v4")
 
     def test_hosted_model_defaults_preserve_opt_in_and_explicit_overrides(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -984,7 +984,8 @@ class TestConfigLoader(unittest.TestCase):
         self.assertFalse(routing.enabled)
         self.assertEqual(routing.nvidia_model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(routing.nvidia_fallback_models, [])
-        self.assertEqual(config.matching.resume_generation.runtime.model, "mistralai/mistral-large-4-1t-a52b")
+        self.assertEqual(config.matching.resume_generation.runtime.model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(config.matching.resume_generation.prompt_version, ResumeGenerationConfig().prompt_version)
         self.assertTrue(config.matching.resume_generation.fallback_to_deterministic)
 
         with patch.dict(os.environ, {

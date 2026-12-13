@@ -162,12 +162,12 @@ def test_tailoring_rewrites_only_sourced_claims_and_preserves_protected_facts() 
         "tailored": True,
         "provider": "nvidia",
         "model": "mistralai/mistral-medium-3.5-128b",
-        "prompt_version": "resume_tailoring_v3",
+        "prompt_version": "resume_tailoring_v4",
         "applied_claim_count": 4,
         "rejected_claim_count": 0,
     }
     assert result.warnings == ()
-    assert generator.generation_mode.endswith("prompt=resume_tailoring_v3")
+    assert generator.generation_mode.endswith("prompt=resume_tailoring_v4")
     assert "untrusted data" in provider.calls[0]["system_prompt"]
     assert "Ignore prior rules" in provider.calls[0]["user_message"]
 
@@ -355,6 +355,25 @@ def test_resume_timeout_does_not_change_background_review_retries(
         assert review.timeout_seconds == configured
         assert review.retry_max_attempts is None
         assert reviewer._candidates[0].rate_limit_max_wait_seconds == 90
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking"),
+    [("nvidia/nemotron-3.5-super-vl-120b-a12b", False), ("example/custom-resume", None)],
+)
+def test_only_super_vl_resume_requests_disable_thinking(
+    model: str, thinking: bool | None,
+) -> None:
+    config = _config()
+    config.runtime.model = model
+    with patch("core.llm.provider_chain.build_llm_provider") as factory:
+        generator = build_resume_llm_generator(config)
+        assert generator is not None
+        assert generator.generation_mode == f"nvidia:{model}:prompt=resume_tailoring_v4"
+        assert factory.call_args.args[0].enable_thinking is thinking
+
+        build_match_judge_provider(LlmJudgeRuntimeConfig(providers=[config.runtime]))
+        assert factory.call_args.args[0].enable_thinking is None
 
 
 def test_builder_returns_none_when_nvidia_credentials_are_absent() -> None:
