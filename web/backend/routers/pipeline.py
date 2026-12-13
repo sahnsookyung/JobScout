@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import math
 import re
 import uuid
 from contextlib import closing
@@ -42,7 +43,7 @@ from core.llm.global_budget import (
     GlobalLlmBudgetUnavailable,
     ensure_global_llm_budget_available,
 )
-from core.scraper.jobspy_client import JobSpyClient
+from core.scraper.jobspy_client import JobSpyClient, iter_scraper_sites
 from core.matching_run_state import read_matching_state
 from core.redis_streams import (
     _sanitize_log,
@@ -698,7 +699,7 @@ def get_fetch_sources(
             api_health=api_health,
             external_statuses=external_statuses,
         )
-        for scraper_cfg in config.scrapers
+        for scraper_cfg in iter_scraper_sites(config.scrapers)
     ]
     sources = [
         source
@@ -744,7 +745,18 @@ def _require_source_fetch_admin(request: Request) -> None:
             message="Tenant admin access is required for hosted source fetching.",
         )
 
-@router.post("/source-fetch", response_model=SourceFetchResponse)
+@router.post(
+    "/source-fetch",
+    response_model=SourceFetchResponse,
+    responses={
+        403: {"model": SourceFetchResponse | ApiError, "description": "Access or deployment policy denied"},
+        404: {"model": SourceFetchResponse, "description": "Unknown source"},
+        429: {"model": SourceFetchResponse, "description": "Source limit reached"},
+        502: {"model": SourceFetchResponse, "description": "Source returned an invalid response"},
+        503: {"model": SourceFetchResponse, "description": "Fetch or import service unavailable"},
+        504: {"model": SourceFetchResponse, "description": "Source timed out"},
+    },
+)
 def fetch_seed_source_endpoint(
     request: Request,
     body: SourceFetchRequest,
@@ -758,21 +770,47 @@ def fetch_seed_source_endpoint(
             tenant_id=get_tenant_context(request).tenant_id,
             limit=body.limit,
         )
-        status_code = 200 if summary.success else 429
-        return JSONResponse(status_code=status_code, content=summary.as_dict())
+        result = summary.as_dict()
+        if summary.success:
+            return JSONResponse(content=result)
+        deadline = result.get("next_eligible_at")
+        seconds = None
+        if deadline:
+            remaining = datetime.fromisoformat(deadline) - datetime.now(timezone.utc)
+            seconds = max(0, math.ceil(remaining.total_seconds()))
+        result.update(
+            code="external_seed_min_interval", message="This source was fetched recently.",
+            retryable=True, retry_after_seconds=seconds,
+        )
+        return JSONResponse(status_code=429, content=result, headers=_retry_headers(seconds))
     except PipelineApiError as exc:
         return _pipeline_error_response(exc)
     except ExternalSeedFetchError as exc:
+        seconds = exc.retry_after_seconds if exc.retryable else None
+        next_eligible_at = (
+            (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+            if seconds else None
+        )
         return JSONResponse(
             status_code=exc.status_code,
+            headers=_retry_headers(seconds),
             content=SourceFetchResponse(
                 success=False,
                 source=body.source,
-                status="degraded",
+                status="rate_limited" if exc.status_code == 429 else "degraded",
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+                retry_after_seconds=seconds,
+                next_eligible_at=next_eligible_at,
                 failure_class=exc.failure_class,
                 warnings=[exc.message],
             ).model_dump(),
         )
+
+
+def _retry_headers(seconds: int | None) -> dict[str, str]:
+    return {"Retry-After": str(seconds)} if seconds else {}
 
 
 @router.post(

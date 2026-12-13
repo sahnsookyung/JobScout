@@ -3,20 +3,26 @@
 Match endpoints - view and manage job matches.
 """
 
-import uuid
 import logging
+import math
+import uuid
 from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from core.http_retry import parse_retry_after
 from core.llm_evaluation import (
     LlmJudgeConflictError,
+    LlmJudgeCooldownError,
     LlmJudgeQuotaExceededError,
     LlmJudgeUnavailableError,
     MatchLlmEvaluationService,
     evaluation_public_dict,
 )
 from core.llm_evaluation_queue import enqueue_llm_evaluation
+from core.operational_alerts import report_incident
 from core.public_concurrency import PublicTaskAlreadyRunning
 from core.metrics import record_match_query_payload_bytes
 from ..dependencies import TenantContext, get_current_user, get_db, get_tenant_context
@@ -33,6 +39,7 @@ from ..models.responses import (
     MatchLlmEvaluationListResponse,
     MatchLlmEvaluationMutationResponse,
     MatchLlmEvaluationSummary,
+    OperationError,
     StatsResponse,
 )
 from .stats import build_stats_response
@@ -86,6 +93,63 @@ def _llm_evaluation_queue_unavailable_detail(exc: BaseException) -> str:
             return "LLM evaluation queue unavailable: provider rate limit"
         current = current.__cause__ or current.__context__
     return "LLM evaluation queue unavailable"
+
+
+def _evaluation_error(
+    status: int, code: str, message: str, *, retryable: bool,
+    seconds: int | None = None, detail: str | None = None,
+) -> JSONResponse:
+    # Keep detail for FastAPI clients and error for the legacy hosted handler.
+    body = OperationError(
+        code=code, message=message, detail=detail or message, error=detail or message,
+        retryable=retryable, retry_after_seconds=seconds,
+    )
+    return JSONResponse(
+        status_code=status, content=body.model_dump(exclude_none=True),
+        headers={"Retry-After": str(seconds)} if seconds else {},
+    )
+
+
+def _evaluation_policy_error(exc: LlmJudgeQuotaExceededError | LlmJudgeUnavailableError) -> JSONResponse:
+    if isinstance(exc, LlmJudgeCooldownError):
+        return _evaluation_error(
+            429, "llm.provider_cooldown", "The review provider is temporarily limiting requests.",
+            retryable=True, seconds=exc.retry_after_seconds,
+        )
+    if isinstance(exc, LlmJudgeQuotaExceededError):
+        return _evaluation_error(
+            429, "llm.account_quota", "Review quota exceeded for this account. Check your usage limits.",
+            retryable=False,
+        )
+    if exc.reason == "quota_backend_unavailable":
+        return _evaluation_error(
+            503, "llm.quota_unavailable", "The review quota could not be verified.", retryable=True,
+        )
+    return _evaluation_error(
+        503, "llm.unavailable", "Reviews are unavailable. Ask an administrator to check the provider settings.",
+        retryable=False,
+    )
+
+
+def _evaluation_enqueue_error(exc: Exception) -> JSONResponse:
+    if isinstance(exc, PublicTaskAlreadyRunning):
+        return _evaluation_error(409, "llm.already_running", "A review is already running.", retryable=False)
+    detail = _llm_evaluation_queue_unavailable_detail(exc)
+    throttled = "rate limit" in detail
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    wait = parse_retry_after(headers.get("Retry-After")) if headers else None
+    seconds = math.ceil(wait) if wait else None
+    code = "llm.provider_rate_limit" if throttled else "llm.queue_unavailable"
+    logger.warning("Could not queue a review (%s)", code)
+    report_incident(
+        "llm", "rate_limit" if throttled else "queue_unavailable",
+        provider=None if throttled else "redis", retry_after_seconds=seconds,
+    )
+    return _evaluation_error(
+        503, code,
+        "The review provider is limiting requests." if throttled else "The review queue is temporarily unavailable.",
+        detail=detail, retryable=True, seconds=seconds,
+    )
 
 
 def validate_uuid(match_id: str) -> str:
@@ -464,8 +528,8 @@ def list_match_llm_evaluations(
         400: {"description": "Invalid match ID"},
         404: {"description": "Match not found"},
         409: {"description": "Evaluation already running"},
-        429: {"description": "LLM judge quota exhausted"},
-        503: {"description": "LLM judge unavailable"},
+        429: {"model": OperationError, "description": "Account quota or provider cooldown"},
+        503: {"model": OperationError, "description": "Review service unavailable"},
     },
 )
 def generate_match_llm_evaluation(
@@ -489,10 +553,8 @@ def generate_match_llm_evaluation(
         raise HTTPException(status_code=404, detail="Match not found") from exc
     except LlmJudgeConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except LlmJudgeQuotaExceededError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except LlmJudgeUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (LlmJudgeQuotaExceededError, LlmJudgeUnavailableError) as exc:
+        return _evaluation_policy_error(exc)
 
     should_run = bool(getattr(result, "should_run", False))
     if should_run:
@@ -506,13 +568,7 @@ def generate_match_llm_evaluation(
                 tenant_id=tenant_context.tenant_id,
             )
         except Exception as exc:
-            logger.exception("Failed to enqueue LLM evaluation %s", result.evaluation.id)
-            if isinstance(exc, PublicTaskAlreadyRunning):
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            raise HTTPException(
-                status_code=503,
-                detail=_llm_evaluation_queue_unavailable_detail(exc),
-            ) from exc
+            return _evaluation_enqueue_error(exc)
         _bind_public_operation_lease(request, result.evaluation.id)
 
     return MatchLlmEvaluationMutationResponse(
@@ -530,8 +586,8 @@ def generate_match_llm_evaluation(
         400: {"description": "Invalid match/evaluation ID"},
         404: {"description": "Evaluation not found"},
         409: {"description": "Evaluation is not retryable"},
-        429: {"description": "LLM judge quota exhausted"},
-        503: {"description": "LLM judge unavailable"},
+        429: {"model": OperationError, "description": "Account quota or provider cooldown"},
+        503: {"model": OperationError, "description": "Review service unavailable"},
     },
 )
 def retry_match_llm_evaluation(
@@ -556,10 +612,8 @@ def retry_match_llm_evaluation(
         raise HTTPException(status_code=404, detail="Evaluation not found") from exc
     except LlmJudgeConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except LlmJudgeQuotaExceededError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except LlmJudgeUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (LlmJudgeQuotaExceededError, LlmJudgeUnavailableError) as exc:
+        return _evaluation_policy_error(exc)
 
     try:
         _run_match_llm_evaluation_background(
@@ -571,13 +625,7 @@ def retry_match_llm_evaluation(
             tenant_id=tenant_context.tenant_id,
         )
     except Exception as exc:
-        logger.exception("Failed to enqueue LLM evaluation retry %s", result.evaluation.id)
-        if isinstance(exc, PublicTaskAlreadyRunning):
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        raise HTTPException(
-            status_code=503,
-            detail=_llm_evaluation_queue_unavailable_detail(exc),
-        ) from exc
+        return _evaluation_enqueue_error(exc)
     _bind_public_operation_lease(request, result.evaluation.id)
 
     return MatchLlmEvaluationMutationResponse(

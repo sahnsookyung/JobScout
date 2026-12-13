@@ -24,6 +24,15 @@ class ApiError(BaseModel):
     fields: Optional[List[ApiFieldError]] = None
 
 
+class OperationError(ApiError):
+    """A safe error message and retry policy for a failed operation."""
+
+    success: Literal[False] = False
+    error: str
+    retryable: bool
+    retry_after_seconds: Optional[int] = Field(default=None, ge=0)
+
+
 class MatchLlmEvaluationSummary(BaseModel):
     """Safe public summary of a cached match-level LLM evaluation."""
 
@@ -803,6 +812,10 @@ class SourceFetchResponse(BaseModel):
     next_eligible_at: Optional[str] = None
     failure_class: Optional[str] = None
     budget_remaining: Optional[int] = None
+    code: Optional[str] = None
+    message: Optional[str] = None
+    retryable: Optional[bool] = None
+    retry_after_seconds: Optional[int] = Field(default=None, ge=0)
 
 class NotificationDeliveryResponse(BaseModel):
     """Sanitized notification delivery history row."""
