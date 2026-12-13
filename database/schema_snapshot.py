@@ -180,6 +180,9 @@ def _constraints(conn: Connection) -> list[dict[str, Any]]:
             JOIN pg_class cls ON cls.oid = pgc.conrelid AND cls.relname = tc.table_name
             JOIN pg_namespace n ON n.oid = cls.relnamespace AND n.nspname = tc.table_schema
             WHERE tc.table_schema = 'public'
+              -- PostgreSQL 18+ also catalogs NOT NULL here. Column nullability
+              -- already captures it on every supported server version.
+              AND pgc.contype <> 'n'
               AND tc.table_name NOT IN :system_tables
             ORDER BY tc.table_name, tc.constraint_name
             """
