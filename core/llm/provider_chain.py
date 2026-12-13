@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List
 
 from core.config_loader import LlmJudgeProviderRuntimeConfig, LlmJudgeRuntimeConfig
 from core.llm.interfaces import LLMProvider
-from core.llm.errors import LLMOutputTruncatedError
+from core.llm.errors import LLMOutputTruncatedError, is_local_llm_endpoint
+from core.llm.openai_service import _wait_from_rate_limit_headers
 from core.llm.global_budget import GlobalLlmBudgetExceeded, GlobalLlmBudgetUnavailable
 from core.llm.provider_factory import RuntimeLLMConfig, build_llm_provider
 from core.llm.provider_rate_limiter import (
@@ -69,10 +72,31 @@ def classify_llm_provider_error(exc: BaseException) -> str:
     if isinstance(exc, LLMOutputTruncatedError):
         return "output_truncated"
     status_code = _status_code(exc)
-    message = str(exc).lower()
+    message = str(exc)[:4096].lower()
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        message += " " + str(body.get("error", body))[:4096].lower()
     class_name = exc.__class__.__name__.lower()
+    if isinstance(exc, ValueError) and (
+        isinstance(exc, json.JSONDecodeError)
+        or any(marker in message for marker in ("schema", "json", "validation"))
+    ):
+        return "schema_error"
+    if status_code in {401, 403}:
+        return "invalid_auth"
+    if status_code in {404, 410}:
+        # A wrong API path is not evidence that the requested model was retired.
+        model_detail = message.replace("_", " ").replace("-", " ")
+        if re.search(
+            r"\b(?:unsupported|unknown|retired|decommissioned) model\b|"
+            r"\bmodel\b.{0,180}\b(?:not found|unknown|unsupported|does not exist|not available|"
+            r"no longer (?:available|supported)|end of life|removed|retired|decommissioned|deprecated)\b",
+            model_detail,
+        ):
+            return "unsupported_model"
+        return "endpoint_not_found"
     if status_code == 402 or (status_code == 429 and any(
-        marker in message for marker in ("per day limit exceeded", "daily", "insufficient_quota", "billing")
+        marker in message for marker in ("per day", "daily", "insufficient_quota", "billing", "tpd limit")
     )):
         return "provider_quota"
     if status_code == 413 or "request too large" in message or "context length" in message:
@@ -90,17 +114,44 @@ def classify_llm_provider_error(exc: BaseException) -> str:
         return "connection_error"
     if status_code is not None and 500 <= status_code <= 599:
         return "server_error"
-    if status_code in {401, 403} or "invalid api key" in message or "unauthorized" in message:
+    if "invalid api key" in message or "unauthorized" in message:
         return "invalid_auth"
-    if status_code in {404, 410} or "unsupported model" in message or "model not found" in message:
+    if any(marker in message for marker in ("unsupported model", "model not found", "model_not_found")):
         return "unsupported_model"
     if status_code in {400, 422}:
         return "invalid_request"
-    if isinstance(exc, json.JSONDecodeError) or (isinstance(exc, ValueError) and (
-        "schema" in message or "json" in message or "validation" in message
-    )):
-        return "schema_error"
     return "unknown"
+
+
+def report_provider_failure(
+    exc: BaseException, category: str, provider: str | None = None,
+) -> None:
+    """Report one confirmed upstream failure even when a configured fallback succeeds."""
+    if category not in {
+        "rate_limit", "provider_quota", "unsupported_model", "endpoint_not_found",
+        "timeout", "connection_error", "server_error", "invalid_auth",
+    } or isinstance(exc, ValueError) or getattr(exc, "_jobscout_reported", False) is True:
+        return
+    from core.operational_alerts import report_incident
+
+    if not provider:
+        request = getattr(exc, "request", None)
+        host = getattr(getattr(request, "url", None), "host", None)
+        provider = {
+            "integrate.api.nvidia.com": "nvidia",
+            "api.groq.com": "groq",
+            "api.cerebras.ai": "cerebras",
+            "api.openai.com": "openai",
+        }.get(host, "openai_compatible")
+    try:
+        report_incident(
+            "llm", category, provider=provider,
+            retry_after_seconds=_wait_from_rate_limit_headers(exc) or None,
+        )
+        setattr(exc, "_jobscout_reported", True)
+    except Exception:
+        # Optional operator telemetry must not interrupt a configured fallback.
+        return
 
 
 def llm_error_is_transient(category: str) -> bool:
@@ -114,8 +165,7 @@ def llm_error_is_retryable(category: str) -> bool:
 def _has_auth(entry: LlmJudgeProviderRuntimeConfig) -> bool:
     if entry.api_key or entry.api_secret or entry.headers:
         return True
-    base_url = str(entry.base_url or "").lower()
-    return any(host in base_url for host in ("localhost", "127.0.0.1", "ollama"))
+    return is_local_llm_endpoint(str(entry.base_url or ""))
 
 
 def configured_provider_entries(
@@ -283,14 +333,14 @@ class LLMProviderChain(LLMProvider):
                 raise
             except ProviderCircuitOpen as exc:
                 last_error = exc
-                last_category = "circuit_open"
+                last_category = exc.error_category
                 self._append_failure_attempt(
                     candidate,
                     started=started,
                     status="circuit_open",
                     error_category=last_category,
-                    retryable=True,
-                    retry_after_seconds=exc.retry_after_seconds,
+                    retryable=exc.retryable,
+                    retry_after_seconds=exc.retry_after_seconds if exc.retryable else None,
                 )
                 if index < len(self._candidates) - 1:
                     self._record_fallback(
@@ -303,7 +353,7 @@ class LLMProviderChain(LLMProvider):
                     "LLM provider chain failed.",
                     error_category=last_category,
                     attempts=list(self.last_attempts),
-                    retryable=True,
+                    retryable=exc.retryable,
                 ) from exc
             except ProviderRateLimitExceeded as exc:
                 last_error = exc
@@ -332,8 +382,20 @@ class LLMProviderChain(LLMProvider):
             except Exception as exc:
                 last_error = exc
                 last_category = classify_llm_provider_error(exc)
-                if last_category == "provider_quota":
-                    self._circuit_breaker.defer(candidate.name, model=candidate.model, seconds=3600)
+                report_provider_failure(exc, last_category, candidate.provider_name)
+                delay = _wait_from_rate_limit_headers(exc) or None
+                if last_category == "unsupported_model":
+                    self._circuit_breaker.defer(
+                        candidate.name, model=candidate.model, seconds=900, reason="unsupported_model",
+                    )
+                    delay = None
+                elif last_category == "provider_quota":
+                    delay = delay or 3600
+                    self._circuit_breaker.defer(candidate.name, model=candidate.model, seconds=math.ceil(delay))
+                elif last_category == "rate_limit" and delay:
+                    self._circuit_breaker.defer(
+                        candidate.name, model=candidate.model, seconds=math.ceil(delay), reason="rate_limit",
+                    )
                 if last_category in CIRCUIT_FAILURE_CATEGORIES:
                     self._circuit_breaker.record_failure(candidate.name, model=candidate.model)
                 self._append_failure_attempt(
@@ -342,6 +404,7 @@ class LLMProviderChain(LLMProvider):
                     status="failed",
                     error_category=last_category,
                     retryable=llm_error_is_retryable(last_category),
+                    retry_after_seconds=delay,
                 )
                 should_fallback = (
                     index < len(self._candidates) - 1
@@ -370,7 +433,7 @@ class LLMProviderChain(LLMProvider):
                     error_category=last_category,
                     attempts=list(self.last_attempts),
                     retryable=llm_error_is_retryable(last_category),
-                ) from exc
+                ) from None
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.last_success = {
                 "provider": candidate.name,

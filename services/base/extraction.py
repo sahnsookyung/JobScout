@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 _FAILURE_CATEGORIES = frozenset({
     "circuit_open", "connection_error", "daily_quota", "input_too_large", "invalid_auth",
     "invalid_request", "output_truncated", "provider_quota", "rate_limit", "schema_error",
-    "server_error", "timeout", "unsupported_model",
+    "server_error", "timeout", "unsupported_model", "endpoint_not_found",
 })
 
 
@@ -117,6 +117,11 @@ def _on_extraction_error(
     if quota_reason:
         logger.warning("Extraction quota exhausted: job_id=%s category=%s", job_id, quota_reason)
         raise ProviderQuotaExceeded(quota_reason, reset_at=getattr(e, "reset_at", None)) from None
+
+    if category in {"invalid_auth", "unsupported_model", "endpoint_not_found", "provider_quota", "rate_limit"}:
+        # Repeating this call in the batch would bypass provider-level backoff.
+        logger.warning("Job extraction deferred: job_id=%s category=%s", job_id, category)
+        return True
 
     if attempt == len(retry_intervals) - 1:
         logger.error(

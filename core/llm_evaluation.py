@@ -27,6 +27,8 @@ from core.ephemeral_quota import (
     public_testing_quotas_enabled,
 )
 from core.llm.interfaces import LLMProvider
+from core.llm.errors import is_local_llm_endpoint
+from core.llm.openai_service import _wait_from_rate_limit_headers
 from core.llm.provider_chain import (
     build_match_judge_provider,
     classify_llm_provider_error,
@@ -257,6 +259,30 @@ class LlmJudgeUnavailableError(RuntimeError):
 
 class LlmJudgeQuotaExceededError(RuntimeError):
     """Raised when the per-user LLM judge budget is exhausted."""
+
+
+class LlmJudgeCooldownError(LlmJudgeQuotaExceededError):
+    def __init__(self, seconds: int) -> None:
+        super().__init__("The review provider is cooling down.")
+        self.retry_after_seconds = seconds
+
+
+def _remaining_cooldown(queue: dict[str, Any]) -> int | None:
+    try:
+        deadline = datetime.fromisoformat(queue["next_retry_at"])
+        return max(0, math.ceil((deadline - datetime.now(timezone.utc)).total_seconds()))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _respect_provider_cooldown(evaluation: LlmMatchEvaluation) -> None:
+    if evaluation.status != LLM_EVALUATION_FAILED or not evaluation.retryable:
+        return
+    analysis = evaluation.analysis if isinstance(evaluation.analysis, dict) else {}
+    queue = analysis.get("queue")
+    seconds = _remaining_cooldown(queue) if isinstance(queue, dict) else None
+    if seconds:
+        raise LlmJudgeCooldownError(seconds)
 
 
 class LlmJudgeConflictError(RuntimeError):
@@ -505,6 +531,7 @@ class MatchLlmEvaluationService:
         """Reuse an exact cache hit, repairing only a deleted match link."""
         if evaluation.job_match_id is not None and evaluation.job_match_id != match.id:
             raise LookupError("Evaluation not found")
+        _respect_provider_cooldown(evaluation)
         if evaluation.status in {LLM_EVALUATION_PENDING, LLM_EVALUATION_RUNNING}:
             if force:
                 raise LlmJudgeConflictError("An LLM evaluation is already running for this match.")
@@ -649,6 +676,7 @@ class MatchLlmEvaluationService:
         if evaluation.status != LLM_EVALUATION_FAILED or not bool(evaluation.retryable):
             raise LlmJudgeConflictError("Only retryable failed LLM evaluations can be retried.")
 
+        _respect_provider_cooldown(evaluation)
         self._check_daily_quota(owner_id)
 
         analysis = dict(evaluation.analysis) if isinstance(evaluation.analysis, dict) else {}
@@ -656,6 +684,8 @@ class MatchLlmEvaluationService:
         queue_metadata = (
             dict(existing_queue_metadata) if isinstance(existing_queue_metadata, dict) else {}
         )
+        queue_metadata.pop("next_retry_at", None)
+        queue_metadata.pop("retry_after_seconds", None)
         queue_metadata.update(
             {
                 "enqueue_reason": "retry_now",
@@ -752,8 +782,12 @@ class MatchLlmEvaluationService:
                         tenant_id=tenant_id,
                     )
                     stats["enqueued"] += 1
+            except LlmJudgeCooldownError:
+                # A previous attempt on this match has its own retry deadline.
+                logger.info("Skipping a review that is waiting for its retry deadline.")
+                continue
             except LlmJudgeQuotaExceededError:
-                logger.info("LLM judge daily quota exhausted for owner %s", _sanitize_log(owner_id))
+                logger.info("LLM judge quota stopped this batch.")
                 break
             except Exception as exc:
                 stats["failed"] += 1
@@ -1697,6 +1731,11 @@ class MatchLlmEvaluationService:
         truncation: dict[str, Any] | None = None,
     ) -> None:
         lifecycle_metadata = self._lifecycle_metadata(evaluation.analysis)
+        for key in ("retry_after_seconds", "next_retry_at", "provider_status_message"):
+            lifecycle_metadata.get("queue", {}).pop(key, None)
+        queue_metadata = lifecycle_metadata.get("queue", {})
+        for field in ("next_retry_at", "retry_after_seconds", "provider_status_message"):
+            queue_metadata.pop(field, None)
         evaluation.status = LLM_EVALUATION_RUNNING
         evaluation.started_at = self._utcnow()
         self.db.flush()
@@ -1761,6 +1800,17 @@ class MatchLlmEvaluationService:
             )
             evaluation.error_code = self._provider_error_code(exc)
             evaluation.retryable = self._provider_error_retryable(exc)
+            if evaluation.retryable:
+                attempts = evaluation.analysis.get("provider_attempts", [])
+                delay = attempts[-1].get("retry_after_seconds") if attempts else None
+                delay = delay or _wait_from_rate_limit_headers(exc)
+                if delay:
+                    wait = math.ceil(delay)
+                    queue = evaluation.analysis.setdefault("queue", {})
+                    queue.update(
+                        retry_after_seconds=wait,
+                        next_retry_at=(self._utcnow() + timedelta(seconds=wait)).isoformat(),
+                    )
         finally:
             evaluation.completed_at = self._utcnow()
             self.db.flush()
@@ -1777,11 +1827,7 @@ class MatchLlmEvaluationService:
 
     @staticmethod
     def _is_local_llm_endpoint(base_url: str) -> bool:
-        lowered = base_url.lower()
-        return any(
-            host in lowered
-            for host in ("localhost", "127.0.0.1", "host.docker.internal", "ollama")
-        )
+        return is_local_llm_endpoint(base_url)
 
     @staticmethod
     def _unavailable_message(reason: str) -> str:
@@ -1822,6 +1868,8 @@ class MatchLlmEvaluationService:
             return "llm_judge_output_truncated"
         if category == "unsupported_model":
             return "llm_judge_unsupported_model"
+        if category in {"endpoint_not_found", "provider_quota", "circuit_open"}:
+            return f"llm_judge_{category}"
         return "llm_judge_failed"
 
     @staticmethod
@@ -1856,6 +1904,9 @@ class MatchLlmEvaluationService:
                     "elapsed_ms": elapsed_ms,
                 }
             )
+            delay = attempt.get("retry_after_seconds")
+            if isinstance(delay, (int, float)) and 0 < delay <= 86400:
+                sanitized[-1]["retry_after_seconds"] = delay
         return sanitized
 
     @staticmethod
@@ -2187,19 +2238,29 @@ def evaluation_public_dict(evaluation: LlmMatchEvaluation) -> dict[str, Any]:
             if retry_after_seconds is None
             else max(int(float(retry_after_seconds)), 0)
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         retry_after_seconds = None
 
     provider_status_message = queue_metadata.get("provider_status_message")
     if not isinstance(provider_status_message, str):
         provider_status_message = None
-    if provider_status_message is None and evaluation.status == LLM_EVALUATION_FAILED:
-        if evaluation.retryable:
-            provider_status_message = "Retryable provider failure; this review can be queued again."
-        elif evaluation.error_code == "llm_judge_token_quota_exceeded":
-            provider_status_message = "Provider rate limit or token quota stopped this review."
-        elif evaluation.error_code:
-            provider_status_message = str(evaluation.error_code).replace("_", " ")
+    if evaluation.status == LLM_EVALUATION_FAILED:
+        remaining = _remaining_cooldown(queue_metadata)
+        if remaining is not None and queue_metadata.get("queue_state") != "deferred":
+            retry_after_seconds = remaining
+        provider_status_message = {
+            "llm_judge_unsupported_model": "This model is unavailable. An administrator must select a supported model.",
+            "llm_judge_endpoint_not_found": "The provider endpoint was not found. Ask an administrator to verify its URL.",
+            "llm_judge_invalid_credentials": "The provider rejected access. Ask an administrator to check credentials.",
+            "llm_judge_provider_quota": "The provider quota is exhausted. Wait for a reset or contact an administrator.",
+            "llm_judge_token_quota_exceeded": "The provider is limiting requests. Wait before trying again.",
+            "llm_judge_provider_timeout": "The provider timed out. Try again later.",
+            "llm_judge_provider_connection_error": "The provider could not be reached. Try again later.",
+            "llm_judge_provider_unavailable": "The provider is temporarily unavailable. Try again later.",
+            "llm_judge_circuit_open": "Reviews are paused while the provider recovers.",
+        }.get(evaluation.error_code, provider_status_message or (
+            "This review failed and can be queued again." if evaluation.retryable else "This review could not be completed."
+        ))
     score_quality = score_quality_metadata(evaluation.llm_score, evaluation.verdict)
     if isinstance(effectiveness.get("score_quality"), dict):
         score_quality = effectiveness["score_quality"]

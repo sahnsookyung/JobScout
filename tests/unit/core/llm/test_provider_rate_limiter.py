@@ -26,6 +26,24 @@ class _FakeRedis:
 
 
 class _FakeCircuitRedis:
+    def set(self, key: str, value: str, *, ex: int, nx: bool) -> bool:
+        if nx and self.exists(key):
+            return False
+        self.setex(key, ex, value)
+        return True
+
+    def eval(self, script: str, keys: int, *args: object) -> int:
+        from core.llm.provider_rate_limiter import _CIRCUIT_SUCCESS, _CIRCUIT_DEFER
+
+        if script == _CIRCUIT_SUCCESS:
+            failure, opened = args
+            return self.delete(failure, opened) if self.get(opened) == "1" else self.delete(failure)
+        assert script == _CIRCUIT_DEFER
+        key, seconds, reason = args
+        if self.get(key) in (None, "1") or self.ttl(key) < seconds:
+            self.setex(key, seconds, reason)
+        return 0
+
     def __init__(self):
         self.values: dict[str, int | str] = {}
         self.ttls: dict[str, int] = {}

@@ -39,6 +39,24 @@ return {0, retry_after_ms, 0}
 """
 
 
+# In-flight successes and transient failures can arrive after another worker
+# has already received an explicit cooldown. Only reset() may cancel that wait.
+_CIRCUIT_SUCCESS = """
+local cleared = redis.call('DEL', KEYS[1])
+if redis.call('GET', KEYS[2]) == '1' then
+    cleared = cleared + redis.call('DEL', KEYS[2])
+end
+return cleared
+"""
+
+_CIRCUIT_DEFER = """
+local reason = redis.call('GET', KEYS[1])
+if not reason or reason == '1' or redis.call('TTL', KEYS[1]) < tonumber(ARGV[1]) then
+    redis.call('SETEX', KEYS[1], ARGV[1], ARGV[2])
+end
+"""
+
+
 class ProviderRateLimitExceeded(RuntimeError):
     """Raised when an LLM provider quota slot is unavailable."""
 
@@ -75,6 +93,13 @@ class ProviderCircuitOpen(RuntimeError):
             f"LLM provider circuit is open for {scope}; "
             f"retry after {self.retry_after_seconds:.2f}s."
         )
+
+
+class ProviderModelUnavailable(ProviderCircuitOpen):
+    """A confirmed missing model remains a configuration failure across jobs."""
+
+    error_category = "unsupported_model"
+    retryable = False
 
 
 @dataclass(frozen=True)
@@ -239,10 +264,18 @@ class ProviderCircuitBreaker:
         try:
             client = self.client_factory()
             open_key = self._open_key(provider_name, model)
-            if not client.exists(open_key):
+            reason = client.get(open_key)
+            if reason is None:
                 return
             ttl = client.ttl(open_key)
-            retry_after_seconds = self.cooldown_seconds if ttl is None or int(ttl) < 0 else int(ttl)
+            if ttl == -2:
+                return
+            retry_after_seconds = self.cooldown_seconds if ttl is None or int(ttl) < 0 else max(1, int(ttl))
+            if reason in {"unsupported_model", b"unsupported_model"}:
+                raise ProviderModelUnavailable(provider_name, retry_after_seconds, model=model)
+            if reason in {"rate_limit", b"rate_limit"}:
+                # Circuit skips normally fall back, but rate-limit fallback is opt-in.
+                raise ProviderRateLimitExceeded(provider_name, retry_after_seconds)
             try:
                 from core.metrics import record_llm_judge_provider_circuit_event
 
@@ -250,14 +283,15 @@ class ProviderCircuitBreaker:
             except Exception:
                 pass
             raise ProviderCircuitOpen(provider_name, retry_after_seconds, model=model)
-        except ProviderCircuitOpen:
+        except (ProviderCircuitOpen, ProviderRateLimitExceeded):
             raise
         except Exception:
             logger.warning("LLM provider circuit unavailable for %s", provider_name)
 
     def record_success(self, provider_name: str, model: str | None = None) -> None:
         try:
-            deleted = self.client_factory().delete(
+            deleted = self.client_factory().eval(
+                _CIRCUIT_SUCCESS, 2,
                 self._failure_key(provider_name, model),
                 self._open_key(provider_name, model),
             )
@@ -278,11 +312,12 @@ class ProviderCircuitBreaker:
             count = int(client.incr(failure_key))
             client.expire(failure_key, self.cooldown_seconds)
             if count >= self.failure_threshold:
-                client.setex(
+                opened = client.set(
                     self._open_key(provider_name, model),
-                    self.cooldown_seconds,
-                    "1",
+                    "1", ex=self.cooldown_seconds, nx=True,
                 )
+                if not opened:
+                    return
                 try:
                     from core.metrics import record_llm_judge_provider_circuit_event
 
@@ -292,11 +327,14 @@ class ProviderCircuitBreaker:
         except Exception:
             logger.warning("Could not record LLM provider circuit failure for %s", provider_name)
 
-    def defer(self, provider_name: str, *, model: str | None = None, seconds: int) -> None:
-        """Persist a bounded cooldown after an explicit provider quota failure."""
+    def defer(
+        self, provider_name: str, *, model: str | None = None, seconds: int, reason: str = "provider_quota",
+    ) -> None:
+        """Persist a bounded cooldown after a provider failure."""
         try:
-            self.client_factory().setex(
-                self._open_key(provider_name, model), min(max(int(seconds), 1), 86400), "1"
+            self.client_factory().eval(
+                _CIRCUIT_DEFER, 1,
+                self._open_key(provider_name, model), min(max(int(seconds), 1), 86400), reason
             )
         except Exception:
             logger.warning("Could not defer LLM provider %s", provider_name)

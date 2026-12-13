@@ -82,6 +82,11 @@ class _RateLimiter:
 
 
 class _Circuit:
+    deferred: tuple[str, str, int, str] | None = None
+
+    def defer(self, provider_name: str, *, model: str, seconds: int, reason: str) -> None:
+        self.deferred = (provider_name, model, seconds, reason)
+
     def __init__(self, *, open_provider: str | None = None):
         self.open_provider = open_provider
         self.failures: list[tuple[str, str | None]] = []
@@ -184,6 +189,7 @@ def test_provider_chain_falls_back_after_unavailable_model(status_code: int) -> 
     assert primary.calls == 1
     assert fallback.calls == 1
     assert chain.last_attempts[0]["error_category"] == "unsupported_model"
+    assert circuit.deferred == ("nvidia", "nvidia-model", 900, "unsupported_model")
     assert chain.last_attempts[0]["retryable"] is False
     assert chain.last_success["provider"] == "groq"
     assert circuit.failures == []

@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
@@ -11,7 +12,8 @@ from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session
 
 from core.config_loader import LlmJudgeRuntimeConfig, MatchLlmJudgeConfig
-from core.llm_evaluation import MatchLlmEvaluationService
+from core.llm_evaluation import LlmJudgeCooldownError, MatchLlmEvaluationService, evaluation_public_dict
+from core.llm_evaluation_queue import _claim_evaluation_for_execution, enqueue_stale_or_retryable_evaluations
 from database.database import worker_database_context
 from database.models import (
     JobMatch,
@@ -69,6 +71,50 @@ def _create_match(db: Session, job: JobPost, owner: UUID) -> JobMatch:
 
 def _result(score: int) -> dict[str, object]:
     return {"score": score, "summary": f"Review {score}", "confidence": 0.9, "verdict": "good"}
+
+
+def test_provider_cooldown_blocks_manual_and_worker_retries(analysis_db: Session) -> None:
+    owner = uuid4()
+    db = analysis_db
+    match = _create_match(db, JobPost(
+        title="Engineer", company="Fixture", canonical_fingerprint=str(uuid4()),
+    ), owner)
+    provider = Mock(spec=["extract_structured_data"])
+    error = RuntimeError("private provider message")
+    error.status_code = 429
+    error.response = SimpleNamespace(headers={"retry-after": "120"})
+    provider.extract_structured_data.side_effect = error
+    judge = _judge(db, provider)
+    result = judge.generate_for_match(match.id, owner_id=owner).evaluation
+    response = evaluation_public_dict(result)
+    assert 0 < response["retry_after_seconds"] <= 120
+    assert "private provider message" not in str(response)
+    assert "limiting requests" in response["provider_status_message"]
+
+    with patch.object(judge, "_check_daily_quota") as quota:
+        with pytest.raises(LlmJudgeCooldownError):
+            judge.retry_evaluation(match.id, result.id, owner_id=owner)
+        with pytest.raises(LlmJudgeCooldownError):
+            judge.start_for_match(match.id, owner_id=owner, force=True)
+        quota.assert_not_called()
+    connection = db.connection()
+
+    def worker_session() -> Session:
+        return Session(connection, join_transaction_mode="create_savepoint")
+
+    with (
+        patch("core.llm_evaluation_queue.SessionLocal", worker_session),
+        patch("core.llm_evaluation_queue.enqueue_llm_evaluation") as enqueue,
+    ):
+        enqueue_stale_or_retryable_evaluations()
+        assert all(call.args[0] != result.id for call in enqueue.call_args_list)
+        assert not _claim_evaluation_for_execution(str(result.id), owner_id=owner)
+        expired = datetime.now(timezone.utc) - timedelta(minutes=2)
+        result.analysis = {"queue": {"next_retry_at": expired.isoformat(), "retry_after_seconds": 120}}
+        db.flush()
+        assert evaluation_public_dict(result)["retry_after_seconds"] == 0
+        assert _claim_evaluation_for_execution(str(result.id), owner_id=owner)
+    provider.extract_structured_data.assert_called_once()
 
 
 def test_selection_and_analysis_isolated_for_identical_inputs(analysis_db: Session) -> None:

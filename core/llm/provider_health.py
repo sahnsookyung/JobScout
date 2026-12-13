@@ -5,15 +5,18 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from redis import Redis
 
 from core.config_loader import LlmJudgeProviderRuntimeConfig, load_config
+from core.llm.openai_service import _wait_from_rate_limit_headers
 from core.llm.provider_chain import (
     CIRCUIT_FAILURE_CATEGORIES,
     classify_llm_provider_error,
     configured_provider_entries,
     llm_error_is_retryable,
+    report_provider_failure,
     runtime_config_from_provider_entry,
     sanitized_provider_config,
 )
@@ -110,6 +113,17 @@ def _provider_status_payload(
     last_canary_by_provider: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     sanitized = sanitized_provider_config(entry)
+    # The runtime URL may carry userinfo, tokens in path segments or a signed
+    # query. Only expose its origin to the status API and canary cache.
+    try:
+        url = urlsplit(sanitized["base_url"])
+        host = url.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        origin = f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
+        sanitized["base_url"] = origin if host and url.scheme in {"http", "https"} else ""
+    except ValueError:
+        sanitized["base_url"] = ""
     name = _entry_name(entry)
     model = str(entry.model or "")
     circuit = circuit_breaker.status(name, model=model)
@@ -130,7 +144,8 @@ def _provider_status_payload(
                 "last_canary_retry_after_seconds": last_canary.get("retry_after_seconds"),
                 "last_canary_elapsed_ms": last_canary.get("elapsed_ms"),
                 "last_canary_checked_at": last_canary.get("checked_at"),
-                "last_canary_error": last_canary.get("error"),
+                # Earlier canary snapshots retained provider response text.
+                "last_canary_error": last_canary.get("error_category"),
             }
         )
     return payload
@@ -201,13 +216,13 @@ def _run_entry_canary(
             "checked_at": checked_at,
         }
     except ProviderCircuitOpen as exc:
-        record_llm_judge_provider_canary(str(entry.provider), "circuit_open", "circuit_open")
+        record_llm_judge_provider_canary(str(entry.provider), "circuit_open", exc.error_category)
         return {
             **payload,
             "status": "circuit_open",
-            "error_category": "circuit_open",
-            "retryable": True,
-            "retry_after_seconds": exc.retry_after_seconds,
+            "error_category": exc.error_category,
+            "retryable": exc.retryable,
+            "retry_after_seconds": exc.retry_after_seconds if exc.retryable else None,
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "checked_at": checked_at,
         }
@@ -224,6 +239,7 @@ def _run_entry_canary(
         }
     except Exception as exc:
         category = classify_llm_provider_error(exc)
+        report_provider_failure(exc, category, str(entry.provider))
         if category in CIRCUIT_FAILURE_CATEGORIES:
             circuit_breaker.record_failure(name, model=model)
         record_llm_judge_provider_canary(str(entry.provider), "failed", category)
@@ -233,7 +249,8 @@ def _run_entry_canary(
             "error_category": category,
             "retryable": llm_error_is_retryable(category),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
-            "error": str(exc)[:300],
+            "retry_after_seconds": _wait_from_rate_limit_headers(exc) or None,
+            "error": category,
             "checked_at": checked_at,
         }
 

@@ -5,6 +5,7 @@ Provides structured data extraction and embedding generation.
 """
 
 import os
+from functools import wraps
 from typing import Dict, Any, List, Optional, Tuple
 import json
 import logging
@@ -18,11 +19,12 @@ import openai
 from openai import OpenAI
 from tenacity import (
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
 from tenacity import RetryCallState
+from core.http_retry import parse_retry_after
 from core.llm.errors import LLMOutputTruncatedError
 from core.llm.global_budget import (
     GlobalLlmBudgetUnavailable,
@@ -63,13 +65,19 @@ MAX_EMBEDDING_BATCH_SIZE = 32
 
 def _is_retryable(exc: BaseException) -> bool:
     """Return True for transient errors that are worth retrying."""
+    if isinstance(exc, (openai.RateLimitError, openai.InternalServerError)):
+        from core.llm.provider_chain import classify_llm_provider_error
+
+        # Never shorten the provider's requested pause or retry a hard quota.
+        return (
+            classify_llm_provider_error(exc) != "provider_quota"
+            and _wait_from_rate_limit_headers(exc) <= LLM_RATE_LIMIT_WAIT_CAP_SECONDS
+        )
     return isinstance(
         exc,
         (
-            openai.RateLimitError,
             openai.APITimeoutError,
             openai.APIConnectionError,
-            openai.InternalServerError,
         ),
     )
 
@@ -78,24 +86,17 @@ def _log_retry(retry_state: RetryCallState) -> None:
     """Log a warning before each retry sleep, including Retry-After info."""
     exc = retry_state.outcome.exception()
     wait = retry_state.next_action.sleep if retry_state.next_action else 0
-    if isinstance(exc, openai.RateLimitError):
-        logger.warning(
-            "Rate limit hit (attempt %s). Waiting %.1fs before retry. Details: %s",
-            retry_state.attempt_number,
-            wait,
-            exc,
-        )
-    else:
-        logger.warning(
-            "Transient API error (attempt %s). Waiting %.1fs before retry. Details: %s",
-            retry_state.attempt_number,
-            wait,
-            exc,
-        )
+    logger.warning(
+        "%s type=%s attempt=%s retry_in=%.1fs",
+        "Rate limit" if isinstance(exc, openai.RateLimitError) else "Transient API error",
+        type(exc).__name__, retry_state.attempt_number, wait,
+    )
 
 
 def _parse_reset_duration(value: str) -> float:
     """Parse an OpenAI reset-timer header value like '1s', '500ms', '1m30s' into seconds."""
+    if not isinstance(value, str) or len(value) > 128:
+        return 0.0
     total = 0.0
     # More specific regex to avoid catastrophic backtracking (S5852)
     for amount, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", value):  # NOSONAR
@@ -108,36 +109,29 @@ def _parse_reset_duration(value: str) -> float:
             total += a * 60
         else:  # h
             total += a * 3600
-    return total
+    return min(total, 86400.0)
 
 
-def _wait_from_rate_limit_headers(exc: openai.RateLimitError) -> float:
+def _wait_from_rate_limit_headers(exc: BaseException) -> float:
     """Extract the longest declared wait from rate-limit response headers.
 
     Reads (in priority order, taking the maximum):
-      - ``retry-after``                standard HTTP, plain seconds
+      - ``retry-after``                seconds or an HTTP date
       - ``x-ratelimit-reset-requests`` OpenAI request-quota reset duration
       - ``x-ratelimit-reset-tokens``   OpenAI token-quota reset duration
 
     Returns 0.0 if no usable header is present.
     """
     try:
-        headers = exc.response.headers
-        candidates: list[float] = []
-
-        retry_after = headers.get("retry-after", "")
-        if retry_after:
-            try:
-                candidates.append(float(retry_after))
-            except ValueError:
-                pass  # ignore non-numeric retry-after header values
+        headers = {k.lower(): v for k, v in exc.response.headers.items()}
+        candidates = [parse_retry_after(headers.get("retry-after")) or 0.0]
 
         for header in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
             parsed = _parse_reset_duration(headers.get(header, ""))
             if parsed > 0:
                 candidates.append(parsed)
 
-        return max(candidates) if candidates else 0.0
+        return max(candidates)
     except Exception:
         return 0.0
 
@@ -145,11 +139,11 @@ def _wait_from_rate_limit_headers(exc: openai.RateLimitError) -> float:
 def _wait_respecting_retry_after(retry_state: RetryCallState) -> float:
     """Return how long tenacity should sleep before the next attempt.
 
-    For ``RateLimitError``: honours server-declared timers via response headers.
+    For rate limits and server errors, respect declared retry times.
     For all other retryable errors: falls back to capped exponential backoff.
     """
     exc = retry_state.outcome.exception()
-    if isinstance(exc, openai.RateLimitError):
+    if isinstance(exc, (openai.RateLimitError, openai.InternalServerError)):
         wait = _wait_from_rate_limit_headers(exc)
         if wait > 0:
             wait = min(wait, LLM_RATE_LIMIT_WAIT_CAP_SECONDS)
@@ -163,15 +157,8 @@ def _wait_respecting_retry_after(retry_state: RetryCallState) -> float:
 
 def _llm_retry(**kwargs):
     """Return a tenacity @retry decorator for LLM API calls."""
-    return retry(
-        retry=retry_if_exception_type(
-            (
-                openai.RateLimitError,
-                openai.APITimeoutError,
-                openai.APIConnectionError,
-                openai.InternalServerError,
-            )
-        ),
+    retry_call = retry(
+        retry=retry_if_exception(_is_retryable),
         wait=_wait_respecting_retry_after,
         stop=lambda state: stop_after_attempt(
             getattr(state.args[0], "retry_max_attempts", LLM_RETRY_MAX_ATTEMPTS)
@@ -181,6 +168,23 @@ def _llm_retry(**kwargs):
         reraise=True,
         **kwargs,
     )
+
+    def decorate(operation):
+        retried = retry_call(operation)
+
+        @wraps(retried)
+        def invoke(*args, **call_kwargs):
+            try:
+                return retried(*args, **call_kwargs)
+            except openai.APIError as exc:
+                from core.llm.provider_chain import classify_llm_provider_error, report_provider_failure
+
+                report_provider_failure(exc, classify_llm_provider_error(exc))
+                raise
+
+        return invoke
+
+    return decorate
 
 
 def _unwrap_schema_spec(spec: Dict[str, Any]) -> Tuple[str, bool, Dict[str, Any]]:
@@ -522,13 +526,6 @@ class OpenAIService(LLMProvider):
             )
             raise
 
-        thought_process = data.get("thought_process", "No reasoning provided.")
-        logger.debug("=" * 60)
-        logger.debug(f"MODEL THINKING ({self.extraction_model}):")
-        logger.debug("-" * 60)
-        logger.debug(thought_process)
-        logger.debug("=" * 60)
-
         return data
 
     def _create_chat_completion(
@@ -624,12 +621,6 @@ class OpenAIService(LLMProvider):
                 "Extract qualification requirements and the job offerings profile."
             ),
         )
-
-        logger.debug("=" * 60)
-        logger.debug(f"REQUIREMENTS EXTRACTION ({self.extraction_model}):")
-        logger.debug("-" * 60)
-        logger.debug("extract_structured_data returned type=%s value=%r", type(data), data)
-        logger.debug("=" * 60)
 
         return data
 

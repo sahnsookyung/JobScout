@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from redis import Redis
-from rq import Queue, Retry
+from rq import Queue, Retry, get_current_job
 from rq.registry import DeferredJobRegistry, FailedJobRegistry, ScheduledJobRegistry, StartedJobRegistry
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -471,6 +471,13 @@ def _schedule_paused_top_n_retry(
     return str(job.id)
 
 
+def _retry_window_open(now: datetime) -> Any:
+    # Both paths use the same UTC ISO timestamps written by the judge. A missing
+    # deadline keeps older failures eligible for recovery.
+    deadline = LlmMatchEvaluation.analysis["queue"]["next_retry_at"].astext
+    return func.coalesce(deadline, "") <= now.isoformat()
+
+
 def _claim_evaluation_for_execution(
     evaluation_id: str,
     *,
@@ -507,6 +514,7 @@ def _claim_evaluation_for_execution(
                         and_(
                             LlmMatchEvaluation.status == LLM_EVALUATION_FAILED,
                             LlmMatchEvaluation.retryable.is_(True),
+                            _retry_window_open(now),
                         ),
                     ),
                 )
@@ -819,6 +827,17 @@ def process_llm_evaluation_task(
             else:
                 evaluation = service.resume_pending_evaluation(evaluation_id)
             if _is_retryable_failed_evaluation(evaluation):
+                analysis = getattr(evaluation, "analysis", None)
+                metadata = analysis.get("queue") if isinstance(analysis, dict) else None
+                wait = metadata.get("retry_after_seconds") if isinstance(metadata, dict) else None
+                job = get_current_job()
+                if job and job.retries_left and isinstance(wait, int) and 0 < wait <= 86400:
+                    # RQ selects the interval based on remaining retries. Never
+                    # shorten the configured backoff or consume a second retry.
+                    intervals = list(job.retry_intervals or [0])
+                    index = max(len(intervals) - job.retries_left, 0)
+                    intervals[index] = max(intervals[index], wait)
+                    job.retry_intervals = intervals
                 error_code = getattr(evaluation, "error_code", None) or "retryable_failure"
                 raise RetryableLlmEvaluationError(
                     f"LLM evaluation {evaluation_id} failed retryably: {error_code}"
@@ -941,6 +960,7 @@ def enqueue_stale_or_retryable_evaluations(
                         and_(
                             LlmMatchEvaluation.status == LLM_EVALUATION_FAILED,
                             LlmMatchEvaluation.retryable.is_(True),
+                            _retry_window_open(datetime.now(timezone.utc)),
                         ),
                     ),
                 )

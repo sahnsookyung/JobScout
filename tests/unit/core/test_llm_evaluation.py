@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from core.llm_evaluation import (
     LlmJudgeConflictError,
+    LlmJudgeCooldownError,
     LlmJudgeQuotaExceededError,
     LlmJudgeUnavailableError,
     MatchLlmEvaluationService,
@@ -21,6 +22,7 @@ from core.llm_evaluation import (
     score_quality_metadata,
 )
 from core.llm.provider_chain import LLMProviderCandidate, LLMProviderChain
+from core.llm.provider_rate_limiter import ProviderCircuitBreaker
 from core.resume_evidence_selection import select_relevant_resume_evidence_units
 from database.database import worker_database_context
 from database.models import (
@@ -1363,7 +1365,8 @@ def test_run_provider_records_successful_fallback_provider_attempts():
                 model="groq-model",
                 provider=fallback,
             ),
-        ]
+        ],
+        circuit_breaker=Mock(spec=ProviderCircuitBreaker),
     )
     service = MatchLlmEvaluationService(db, config=_config(), llm_provider=provider)
     evaluation = _evaluation(status=LLM_EVALUATION_PENDING)
@@ -1399,7 +1402,8 @@ def test_run_provider_does_not_retry_terminal_provider_chain_failure():
                 model="groq-model",
                 provider=fallback,
             ),
-        ]
+        ],
+        circuit_breaker=Mock(spec=ProviderCircuitBreaker),
     )
     service = MatchLlmEvaluationService(db, config=_config(), llm_provider=provider)
     evaluation = _evaluation(status=LLM_EVALUATION_PENDING)
@@ -1497,6 +1501,19 @@ def test_rebuild_match_scope_requires_same_job_fingerprint_and_owner(linked: boo
     assert "structured_resume.owner_id =" in str(query)
     assert "job_post.tenant_id =" in str(query)
     assert "summary_embedding" not in str(query)
+
+
+def test_per_match_cooldown_does_not_stop_the_selection_batch() -> None:
+    db = Mock()
+    db.execute.return_value.scalars.return_value.all.return_value = ["delayed", "ready", "limited", "later"]
+    service = _service(db=db)
+    service.start_for_match = Mock(side_effect=[
+        LlmJudgeCooldownError(60), SimpleNamespace(reused=True, should_run=False),
+        LlmJudgeQuotaExceededError("daily limit"),
+    ])
+    stats = service.evaluate_selection_run("selection", owner_id="owner", top_n=4)
+    assert stats == {"attempted": 3, "reused": 1, "created": 0, "enqueued": 0, "failed": 0}
+    assert [call.args[0] for call in service.start_for_match.call_args_list] == ["delayed", "ready", "limited"]
 
 
 def test_evaluate_selection_run_counts_reuse_create_enqueue_failure_and_quota_stop(monkeypatch):
