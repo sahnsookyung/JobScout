@@ -152,6 +152,10 @@ services:
 
   notification-worker:
     <<: *service-common
+    env_file:
+      - .env
+      - path: .env.ops
+        required: false
     container_name: ${NOTIFICATION_WORKER_CONTAINER_NAME:-jobscout-notification-worker}
     build:
       context: .
