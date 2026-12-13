@@ -122,11 +122,10 @@ def _mark_job_embedding_batch_failed(job_ids: tuple[object, ...], error: str) ->
         try:
             with job_uow() as repo:
                 repo.mark_embedding_retryable_failed(job_id, error)
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "Failed to persist embedding failure for job_id=%s",
-                job_id,
-                exc_info=True,
+                "Failed to persist embedding failure for job_id=%s (%s)",
+                job_id, type(exc).__name__,
             )
 
 
@@ -143,17 +142,8 @@ def _save_job_embedding(job_id: object, vector) -> bool:
 
 def _persist_job_embedding_failure(job_id: object, exc: Exception) -> None:
     """Persist a retryable failure for a job embedding write-back."""
-    try:
-        with job_uow() as repo:
-            # Empty/invalid provider responses and rate limits should remain
-            # unprocessed so queue-first reconciliation can retry later.
-            repo.mark_embedding_retryable_failed(job_id, f"{type(exc).__name__}: {exc}")
-    except Exception:
-        logger.warning(
-            "Failed to persist embedding failure for job_id=%s",
-            job_id,
-            exc_info=True,
-        )
+    logger.error("Job embedding write failed job_id=%s (%s)", job_id, type(exc).__name__)
+    _mark_job_embedding_batch_failed((job_id,), "embedding_write_failed")
 
 
 def _process_job_embedding_batch(
@@ -162,28 +152,44 @@ def _process_job_embedding_batch(
     job_data: list[tuple[object, str]],
 ) -> int:
     """Generate and persist job embeddings for one batch."""
-    if not job_data or stop_event.is_set():
+    if not job_data:
         return 0
 
     job_ids, job_texts = zip(*job_data)
-    try:
-        vectors = ctx.job_etl_service.ai.generate_embeddings_batch(list(job_texts))
-    except Exception as exc:
-        logger.exception("Batch job embedding API failed")
-        _mark_job_embedding_batch_failed(job_ids, f"{type(exc).__name__}: {exc}")
-        return 0
-
+    handled = 0
     job_success = 0
-    for job_id, vector in zip(job_ids, vectors):
+    retry_reason = "embedding_cancelled"
+    try:
         if stop_event.is_set():
-            break
+            return 0
         try:
-            if _save_job_embedding(job_id, vector):
-                job_success += 1
+            vectors = ctx.job_etl_service.ai.generate_embeddings_batch(list(job_texts))
         except Exception as exc:
-            _persist_job_embedding_failure(job_id, exc)
-            logger.exception("Failed job embedding write-back job_id=%s", job_id)
-    return job_success
+            logger.error("Batch job embedding API failed (%s)", type(exc).__name__)
+            retry_reason = "embedding_provider_failed"
+            return 0
+
+        # A missing vector can shift every subsequent job/vector pairing.
+        if not isinstance(vectors, list) or len(vectors) != len(job_ids):
+            logger.error("Job embedding provider returned an unexpected vector count")
+            retry_reason = "embedding_response_count_mismatch"
+            return 0
+
+        for job_id, vector in zip(job_ids, vectors, strict=True):
+            if stop_event.is_set():
+                break
+            try:
+                if _save_job_embedding(job_id, vector):
+                    job_success += 1
+            except Exception as exc:
+                _persist_job_embedding_failure(job_id, exc)
+            handled += 1
+        return job_success
+    finally:
+        # Collection already committed these claims. Release only the unhandled
+        # tail on cancellation, including cancellation during provider I/O.
+        if handled < len(job_ids):
+            _mark_job_embedding_batch_failed(job_ids[handled:], retry_reason)
 
 
 def _process_requirement_embedding_batch(
@@ -198,19 +204,28 @@ def _process_requirement_embedding_batch(
     req_ids, req_texts = zip(*req_data)
     try:
         req_vectors = ctx.job_etl_service.ai.generate_query_embeddings_batch(list(req_texts))
+        if not isinstance(req_vectors, list) or len(req_vectors) != len(req_ids):
+            raise ValueError("Unexpected requirement embedding count")
+    except Exception as exc:
+        logger.warning(
+            "Batch requirement embedding failed (%s), falling back to per-item",
+            type(exc).__name__,
+        )
+    else:
         req_success = 0
-        for req_id, vector in zip(req_ids, req_vectors):
+        for req_id, vector in zip(req_ids, req_vectors, strict=True):
             if stop_event.is_set():
                 break
             try:
                 with job_uow() as repo:
                     repo.save_requirement_embedding(req_id, vector)
                 req_success += 1
-            except Exception:
-                logger.exception("Failed requirement embedding write-back req_id=%s", req_id)
+            except Exception as exc:
+                logger.error(
+                    "Requirement embedding write failed req_id=%s (%s)",
+                    req_id, type(exc).__name__,
+                )
         return req_success
-    except Exception:
-        logger.exception("Batch requirement embedding API failed, falling back to per-item")
 
     req_success = 0
     for req_id in req_ids:
@@ -219,11 +234,12 @@ def _process_requirement_embedding_batch(
         try:
             with job_uow() as repo:
                 req = repo.get_requirement_by_id(req_id)
-                if req:
-                    ctx.job_etl_service.embed_requirement_one(repo, req)
+                if req is None:
+                    continue
+                ctx.job_etl_service.embed_requirement_one(repo, req)
             req_success += 1
-        except Exception:
-            logger.exception("Failed requirement embedding req_id=%s", req_id)
+        except Exception as exc:
+            logger.error("Requirement embedding failed req_id=%s (%s)", req_id, type(exc).__name__)
     return req_success
 
 
@@ -235,6 +251,9 @@ def _run_embedding_batch(ctx: AppContext, stop_event: threading.Event, limit: in
       B) Single batch API call: generate all embeddings at once
       C) Per-item DB transactions: write back (preserves per-item error isolation)
     """
+    if stop_event.is_set():
+        return 0
+
     # Phase A: collect texts while the session is open to avoid detached objects.
     job_data = _collect_job_embedding_data(limit)
     if job_data:
@@ -243,6 +262,8 @@ def _run_embedding_batch(ctx: AppContext, stop_event: threading.Event, limit: in
         logger.info("No jobs need embedding — all already processed")
 
     job_success = _process_job_embedding_batch(ctx, stop_event, job_data)
+    if stop_event.is_set():
+        return job_success
 
     # Phase A: extract id+text while session is open to avoid detached objects.
     req_data = _collect_requirement_embedding_data(limit)
