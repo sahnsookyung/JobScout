@@ -477,7 +477,7 @@ class TestExtractionConsumer:
         enqueue.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_batch_consumer_requeues_on_batch_exception(self):
+    async def test_batch_consumer_requeues_on_batch_exception(self, caplog):
         """Transient batch failures should enqueue a bounded retry payload."""
         from services.extraction.main import ExtractionBatchConsumer
 
@@ -494,6 +494,7 @@ class TestExtractionConsumer:
 
         assert success is False
         assert result["status"] == "failed"
+        assert "db went away" not in caplog.text + str(result)
         assert result["retry_enqueued"] is True
         assert result["batch_retry_count"] == 1
         enqueue.assert_called_once_with(
@@ -502,7 +503,7 @@ class TestExtractionConsumer:
         )
 
     @pytest.mark.asyncio
-    async def test_batch_consumer_backs_off_on_provider_quota(self):
+    async def test_batch_consumer_backs_off_on_provider_quota(self, caplog):
         """Provider quota failures should pause before bounded requeue."""
         from services.base.extraction import ProviderQuotaExceeded
         from services.extraction.main import ExtractionBatchConsumer
@@ -513,7 +514,7 @@ class TestExtractionConsumer:
 
         with patch(
             "services.extraction.main.run_job_extraction",
-            side_effect=ProviderQuotaExceeded("tokens per day limit exceeded"),
+            side_effect=ProviderQuotaExceeded("tokens per day limit exceeded: private request"),
         ), patch("services.extraction.main.enqueue_job", return_value="1-0") as enqueue, patch(
             "services.extraction.main.asyncio.sleep",
             new_callable=AsyncMock,
@@ -528,6 +529,7 @@ class TestExtractionConsumer:
         assert result["retry_enqueued"] is True
         assert result["batch_retry_count"] == 0
         assert result["batch_quota_retry_count"] == 1
+        assert "private request" not in caplog.text + str(result)
         assert result["provider_quota_backoff_seconds"] == 900
         sleep.assert_awaited_once_with(900)
         enqueue.assert_called_once_with(

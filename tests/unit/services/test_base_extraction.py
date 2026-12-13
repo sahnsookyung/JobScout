@@ -21,14 +21,14 @@ class TestFormatHttpError:
 
         mock_response = MagicMock()
         mock_response.status_code = 500
-        mock_response.text = "Internal Server Error"
+        mock_response.text = "private provider message"
+        mock_response.__bool__.return_value = False
         mock_error = MagicMock()
         mock_error.response = mock_response
 
         result = _format_http_error(mock_error)
 
-        assert "HTTP 500" in result
-        assert "Internal Server Error" in result
+        assert result == "HTTP 500"
 
     def test_format_http_error_without_response(self):
         """Test formatting error without response."""
@@ -95,7 +95,7 @@ class TestMarkJobFailed:
             _mark_job_failed(123, "ValueError", "Test error")
 
             mock_repo.mark_extraction_retryable_failed.assert_called_once_with(
-                123, "ValueError: Test error"
+                123, "ValueError: unknown"
             )
 
     def test_mark_job_failed_handles_exception(self):
@@ -158,14 +158,14 @@ class TestOnExtractionError:
 
         assert result is False
 
-    def test_on_extraction_error_provider_quota_aborts_batch(self):
+    def test_on_extraction_error_provider_quota_aborts_batch(self, caplog):
         """Non-transient provider quota raises for stream-level batch retry."""
         from services.base.extraction import ProviderQuotaExceeded, _on_extraction_error
 
-        error = RuntimeError("Tokens per day limit exceeded")
+        error = RuntimeError("private provider detail")
         error.response = MagicMock(  # type: ignore[attr-defined]
             status_code=429,
-            text='{"message":"Tokens per day limit exceeded"}',
+            text='{"message":"Tokens per day limit exceeded: private request"}',
         )
         stop_event = threading.Event()
 
@@ -180,12 +180,13 @@ class TestOnExtractionError:
                     wait_time=30,
                     stop_event=stop_event,
                 )
-            except ProviderQuotaExceeded:
-                pass
+            except ProviderQuotaExceeded as exc:
+                assert str(exc) == "daily_quota"
             else:
                 raise AssertionError("Expected ProviderQuotaExceeded")
 
-        mock_mark.assert_called_once()
+        mock_mark.assert_called_once_with(123, "RuntimeError", "daily_quota")
+        assert "private" not in caplog.text
 
 
 class TestExtractSingleJob:

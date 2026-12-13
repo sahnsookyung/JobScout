@@ -165,8 +165,8 @@ class EmbeddingsConsumer(StreamConsumerWithCompletion):
                 "owner_id": owner_id,
             }
         except Exception as e:
-            logger.exception("❌ Embeddings failed: task_id=%s", task_id)
-            return False, {"status": "failed", "error": str(e)}
+            logger.error("Embeddings failed: task_id=%s type=%s", task_id, type(e).__name__)
+            return False, {"status": "failed", "error": "Resume embedding failed"}
 
 
 class EmbeddingsBatchConsumer(StreamConsumerWithCompletion):
@@ -205,15 +205,15 @@ class EmbeddingsBatchConsumer(StreamConsumerWithCompletion):
         except Exception as exc:
             retry_enqueued, retry_count = _requeue_embeddings_batch(msg)
             logger.warning(
-                "Embeddings batch failed: task_id=%s, retry_enqueued=%s, retry_count=%d",
+                "Embeddings batch failed: task_id=%s, retry_enqueued=%s, retry_count=%d, type=%s",
                 msg["task_id"],
                 retry_enqueued,
                 retry_count,
-                exc_info=True,
+                type(exc).__name__,
             )
             return False, {
                 "status": "failed",
-                "error": str(exc),
+                "error": "Embeddings batch failed",
                 "retry_enqueued": retry_enqueued,
                 "batch_retry_count": retry_count,
             }
@@ -223,14 +223,14 @@ class EmbeddingsBatchConsumer(StreamConsumerWithCompletion):
             matching_jobs_enqueued = _enqueue_followup_matching_jobs(msg)
         except Exception as exc:
             logger.warning(
-                "Unable to enqueue follow-up matching jobs for embeddings task %s",
+                "Unable to enqueue follow-up matching jobs for embeddings task %s: %s",
                 msg["task_id"],
-                exc_info=True,
+                type(exc).__name__,
             )
             return False, {
                 **result,
                 "status": "failed",
-                "error": f"Unable to enqueue follow-up matching jobs: {exc}",
+                "error": "Unable to enqueue follow-up matching jobs (enqueue_matching_jobs)",
                 "followup_stage": "matching",
             }
 

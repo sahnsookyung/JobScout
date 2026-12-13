@@ -12,12 +12,18 @@ from typing import Optional
 
 from core.app_context import AppContext
 from core.llm.global_budget import GlobalLlmBudgetExceeded, GlobalLlmBudgetUnavailable
-from core.llm.provider_chain import LLMProviderChainError
+from core.llm.provider_chain import LLMProviderChainError, classify_llm_provider_error
 from database.uow import job_uow
 from etl.resume.loader import load_resume_with_parser
 from database.models import SYSTEM_OWNER_ID, generate_file_fingerprint
 
 logger = logging.getLogger(__name__)
+
+_FAILURE_CATEGORIES = frozenset({
+    "circuit_open", "connection_error", "daily_quota", "input_too_large", "invalid_auth",
+    "invalid_request", "output_truncated", "provider_quota", "rate_limit", "schema_error",
+    "server_error", "timeout", "unsupported_model",
+})
 
 
 class ProviderQuotaExceeded(RuntimeError):
@@ -30,26 +36,27 @@ class ProviderQuotaExceeded(RuntimeError):
 
 
 def _format_http_error(e: Exception) -> str:
-    """Format HTTP error details for logging."""
-    response = getattr(e, 'response', None)
-    if response:
-        try:
-            text = response.text or ""
-            return f"HTTP {response.status_code}: {text[:500]}"
-        except Exception:
-            return f"HTTP {response.status_code}"
-    return "N/A"
+    """Never include response text, request URLs or headers in diagnostics."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    return f"HTTP {status}" if isinstance(status, int) and 100 <= status <= 599 else "N/A"
 
 
 def _provider_quota_exhausted(e: Exception) -> bool:
     """Return True for provider quota failures that cannot recover in this batch."""
-    if isinstance(e, (GlobalLlmBudgetExceeded, GlobalLlmBudgetUnavailable)):
-        return True
+    return _provider_quota_reason(e) is not None
+
+
+def _provider_quota_reason(e: Exception) -> Optional[str]:
+    """Classify sensitive provider details locally before discarding them."""
+    if isinstance(e, GlobalLlmBudgetExceeded):
+        return "daily_quota"
+    if isinstance(e, GlobalLlmBudgetUnavailable):
+        return "provider_quota"
 
     response = getattr(e, 'response', None)
     status_code = getattr(response, 'status_code', None)
     if status_code != 429:
-        return False
+        return None
 
     try:
         response_text = str(response.text or "")
@@ -60,22 +67,21 @@ def _provider_quota_exhausted(e: Exception) -> bool:
     # Per-minute throttles can recover inside the retry loop. Daily/insufficient
     # quota cannot, so abort the batch and let stream-level retry/backoff own the
     # later retry.
-    non_transient_markers = (
-        "per day limit exceeded",
-        "daily",
-        "insufficient_quota",
-        "billing",
-    )
-    return any(marker in details for marker in non_transient_markers)
+    if any(marker in details for marker in ("per day", "daily", "tpd")):
+        return "daily_quota"
+    if any(marker in details for marker in ("insufficient_quota", "billing")):
+        return "provider_quota"
+    return None
 
 
 def _mark_job_retryable(job_id: int, exc_type: str, exc_message: str) -> None:
     """Persist retryable failure state for backoff-based reprocessing."""
+    category = exc_message if exc_message in _FAILURE_CATEGORIES else "unknown"
     try:
         with job_uow() as repo:
-            repo.mark_extraction_retryable_failed(job_id, f"{exc_type}: {exc_message}")
+            repo.mark_extraction_retryable_failed(job_id, f"{exc_type}: {category}")
     except Exception as mark_err:
-        logger.warning("Failed to mark job %s as retryable failed: %s", job_id, mark_err)
+        logger.warning("Failed to mark job %s as retryable: %s", job_id, type(mark_err).__name__)
 
 
 def _mark_job_failed(job_id: int, exc_type: str, exc_message: str) -> None:
@@ -96,44 +102,33 @@ def _on_extraction_error(
 
     Returns True if the caller should break out of the retry loop.
     """
-    http_details = _format_http_error(e)
-    job_title_str = job_title[:50] if job_title else "unknown"
+    del job_title
     exc_type = type(e).__name__
-    exc_message = str(e)
-    is_last_attempt = attempt == len(retry_intervals) - 1
 
     if isinstance(e, LLMProviderChainError):
         # The chain already tried its eligible providers; durable backoff owns retries.
         _mark_job_retryable(job_id, exc_type, e.error_category)
-        logger.warning("Job extraction providers failed: category=%s", e.error_category)
+        logger.warning("Job extraction providers failed: job_id=%s", job_id)
         return True
 
-    if _provider_quota_exhausted(e):
-        logger.error(
-            "Extraction provider quota exhausted, aborting batch after job_id=%s (title: %r): %s - %s. %s",
-            job_id,
-            job_title_str,
-            exc_type,
-            exc_message,
-            http_details,
-        )
-        _mark_job_retryable(job_id, exc_type, exc_message)
-        raise ProviderQuotaExceeded(exc_message, reset_at=getattr(e, "reset_at", None)) from e
+    quota_reason = _provider_quota_reason(e)
+    category = quota_reason or classify_llm_provider_error(e)
+    _mark_job_retryable(job_id, exc_type, category)
+    if quota_reason:
+        logger.warning("Extraction quota exhausted: job_id=%s category=%s", job_id, quota_reason)
+        raise ProviderQuotaExceeded(quota_reason, reset_at=getattr(e, "reset_at", None)) from None
 
-    if is_last_attempt:
+    if attempt == len(retry_intervals) - 1:
         logger.error(
-            "Extraction failed after %d immediate retries, job_id=%s (title: %r): %s - %s. %s. Deferring to queue retry.",
-            len(retry_intervals), job_id, job_title_str, exc_type, exc_message, http_details,
+            "Extraction retries exhausted: job_id=%s type=%s category=%s status=%s",
+            job_id, exc_type, category, _format_http_error(e),
         )
-        _mark_job_retryable(job_id, exc_type, exc_message)
         return True
-    else:
-        _mark_job_retryable(job_id, exc_type, exc_message)
-        logger.warning(
-            "Extraction attempt %d/%d failed for job %s (title: %r): %s - %s. %s. Retrying in %ds...",
-            attempt + 1, len(retry_intervals), job_id, job_title_str, exc_type, exc_message, http_details, wait_time,
-        )
-        return stop_event.wait(wait_time)
+    logger.warning(
+        "Extraction attempt %d/%d failed: job_id=%s type=%s category=%s status=%s retry_in=%ds",
+        attempt + 1, len(retry_intervals), job_id, exc_type, category, _format_http_error(e), wait_time,
+    )
+    return stop_event.wait(wait_time)
 
 
 def _extract_single_job(

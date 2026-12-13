@@ -329,11 +329,10 @@ class ExtractionBatchConsumer(StreamConsumerWithCompletion):
                 retry_enqueued,
                 retry_count,
                 quota_retry_count,
-                exc_info=True,
             )
             return False, {
                 "status": "failed",
-                "error": str(exc),
+                "error": "Extraction provider quota exhausted",
                 "retry_enqueued": retry_enqueued,
                 "batch_retry_count": retry_count,
                 "batch_quota_retry_count": quota_retry_count,
@@ -342,16 +341,16 @@ class ExtractionBatchConsumer(StreamConsumerWithCompletion):
         except Exception as exc:
             retry_enqueued, retry_count, quota_retry_count = _requeue_extraction_batch(msg)
             logger.warning(
-                "Extraction batch failed: task_id=%s, retry_enqueued=%s, retry_count=%d, quota_retry_count=%d",
+                "Extraction batch failed: task_id=%s, retry_enqueued=%s, retry_count=%d, quota_retry_count=%d, type=%s",
                 msg["task_id"],
                 retry_enqueued,
                 retry_count,
                 quota_retry_count,
-                exc_info=True,
+                type(exc).__name__,
             )
             return False, {
                 "status": "failed",
-                "error": str(exc),
+                "error": "Extraction batch failed",
                 "retry_enqueued": retry_enqueued,
                 "batch_retry_count": retry_count,
                 "batch_quota_retry_count": quota_retry_count,
@@ -367,14 +366,14 @@ class ExtractionBatchConsumer(StreamConsumerWithCompletion):
             followup_payload = _enqueue_followup_embeddings_batch(msg)
         except Exception as exc:
             logger.warning(
-                "Unable to enqueue follow-up embeddings batch for extraction task %s",
+                "Unable to enqueue follow-up embeddings batch for extraction task %s: %s",
                 msg["task_id"],
-                exc_info=True,
+                type(exc).__name__,
             )
             return False, {
                 **result,
                 "status": "failed",
-                "error": f"Unable to enqueue follow-up embeddings batch: {exc}",
+                "error": "Unable to enqueue follow-up embeddings batch (enqueue_embeddings_batch)",
                 "followup_stage": "embeddings",
             }
 

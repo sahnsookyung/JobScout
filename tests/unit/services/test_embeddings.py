@@ -237,7 +237,7 @@ class TestEmbeddingsConsumerClass:
         assert "not generated" in result["error"]
 
     @pytest.mark.asyncio
-    async def test_do_process_failure(self):
+    async def test_do_process_failure(self, caplog):
         """_do_process returns failure on error."""
         from services.embeddings.main import EmbeddingsConsumer
 
@@ -245,7 +245,7 @@ class TestEmbeddingsConsumerClass:
         consumer = EmbeddingsConsumer(mock_ctx)
 
         with patch("services.embeddings.main.generate_resume_embedding",
-                   side_effect=Exception("Embed failed")):
+                   side_effect=Exception("private resume data")):
             success, result = await consumer._do_process(
                 "msg-1",
                 {"task_id": "t-1", "resume_fingerprint": "fp-123"}
@@ -253,7 +253,8 @@ class TestEmbeddingsConsumerClass:
 
         assert success is False
         assert result["status"] == "failed"
-        assert "Embed failed" in result.get("error", "")
+        assert result["error"] == "Resume embedding failed"
+        assert "private resume data" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_batch_consumer_processes_job_batches(self):
@@ -351,7 +352,7 @@ class TestEmbeddingsConsumerClass:
         enqueue.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_batch_consumer_requeues_on_batch_exception(self):
+    async def test_batch_consumer_requeues_on_batch_exception(self, caplog):
         """Transient batch failures should enqueue a bounded retry payload."""
         from services.embeddings.main import EmbeddingsBatchConsumer
 
@@ -368,6 +369,7 @@ class TestEmbeddingsConsumerClass:
 
         assert success is False
         assert result["status"] == "failed"
+        assert "db went away" not in caplog.text + str(result)
         assert result["retry_enqueued"] is True
         assert result["batch_retry_count"] == 1
         enqueue.assert_called_once_with(
