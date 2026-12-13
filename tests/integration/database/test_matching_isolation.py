@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from core.embedding_contract import current_embedding_space
+from database.database import RLS_TENANT_INFO_KEY, RLS_USER_INFO_KEY
 from database.models import JobMatch, JobPost, Tenant, User
 from database.repository import JobRepository
 from services.scorer_matcher.main import _job_preparation_stats
@@ -64,6 +65,13 @@ def test_matching_cache_is_local_to_owner_and_workspace(test_database: str) -> N
                 stats = _job_preparation_stats(fingerprint, **scope)
             assert stats["jobs_seen"] == stats["jobs_ready_to_score"] == 2
             assert stats["jobs_pending_matching"] == 1
+            db.info.update({RLS_USER_INFO_KEY: str(owner), RLS_TENANT_INFO_KEY: str(tenant)})
+            assert repo.get_reusable_matches_for_resume(fingerprint, tenant_id=tenant) == [records[1]]
+            with patch("services.scorer_matcher.main.job_uow", return_value=nullcontext(repo)):
+                visible = _job_preparation_stats(fingerprint)
+            assert visible["jobs_ready_to_score"] == 3
+            assert visible["jobs_pending_matching"] == 1
+            assert visible["jobs_matching_processed_fresh"] == 2
             assert repo.match.invalidate_matches_for_resume_except(fingerprint, [], **scope) == 1
             db.flush()
             assert [m.status for m in records] == ["active", "stale", "active", "active"]

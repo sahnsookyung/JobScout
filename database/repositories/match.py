@@ -5,6 +5,7 @@ from sqlalchemy.orm import contains_eager, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 
 from core.embedding_contract import current_embedding_space
+from database.database import session_database_identity
 from database.models import (
     JobMatch,
     JobMatchRequirement,
@@ -123,7 +124,7 @@ class MatchRepository(BaseRepository):
         tenant_id: Any | None = None,
     ):
         filters = [
-            JobMatch.owner_id == (owner_id or SYSTEM_OWNER_ID),
+            JobMatch.owner_id == (owner_id or session_database_identity(self.db)[0] or SYSTEM_OWNER_ID),
             JobMatch.tenant_id == tenant_id,
             JobPost.tenant_id == tenant_id,
             JobMatch.resume_fingerprint == resume_fingerprint,
@@ -192,7 +193,7 @@ class MatchRepository(BaseRepository):
             select(JobMatch.id)
             .where(
                 JobMatch.job_post_id == JobPost.id,
-                JobMatch.owner_id == (owner_id or SYSTEM_OWNER_ID),
+                JobMatch.owner_id == (owner_id or session_database_identity(self.db)[0] or SYSTEM_OWNER_ID),
                 JobMatch.tenant_id == tenant_id,
                 JobMatch.resume_fingerprint == resume_fingerprint,
                 JobMatch.job_content_hash == JobPost.content_hash,

@@ -41,7 +41,7 @@ from core.redis_streams import (
     is_task_cancellation_requested,
     set_task_state,
 )
-from database.database import current_database_tenant_id
+from database.database import current_database_tenant_id, session_database_identity
 from database.models import JobPost
 from database.repositories.embedding_contract import job_embeddings_ready_clause
 from database.uow import job_uow
@@ -133,9 +133,18 @@ def _job_preparation_stats(
     matching_page_size: Optional[int] = None,
     tenant_id: Optional[str] = None,
 ) -> dict:
-    """Return user-safe active job preparation counts for pipeline visibility."""
+    """Count one workspace, or the global and verified catalogs for an overview."""
     try:
         with job_uow() as repo:
+            session_owner, workspace = session_database_identity(repo.db)
+            owner_id = owner_id or session_owner
+            catalogs = [tenant_id]
+            catalog_filter = JobPost.tenant_id == tenant_id
+            if tenant_id is None and workspace is not None:
+                # An overview includes global jobs and only the installed tenant.
+                # Scheduled page counts always pass the exact tenant explicitly.
+                catalogs.append(workspace)
+                catalog_filter = catalog_filter | (JobPost.tenant_id == workspace)
             extracted = JobPost.is_extracted.is_(True)
             embedded = (
                 JobPost.is_embedded.is_(True)
@@ -149,7 +158,7 @@ def _job_preparation_stats(
                     func.count().filter(extracted, embedded),
                     func.count().filter(~extracted),
                     func.count().filter(extracted, ~embedded),
-                ).where(JobPost.status == "active", JobPost.tenant_id == tenant_id)
+                ).where(JobPost.status == "active", catalog_filter)
             ).one()
             stats = {
                 "jobs_seen": int(jobs_seen),
@@ -159,15 +168,17 @@ def _job_preparation_stats(
             }
             if resume_fingerprint:
                 candidate_preferences = load_candidate_preferences(repo, owner_id)
-                processed_fresh = repo.count_reusable_matches_for_resume(
-                    resume_fingerprint, owner_id=owner_id, tenant_id=tenant_id,
-                )
-                pending_matching = repo.count_pending_matching_jobs(
-                    resume_fingerprint,
-                    owner_id=owner_id,
-                    candidate_preferences=candidate_preferences,
-                    tenant_id=tenant_id,
-                )
+                processed_fresh = pending_matching = 0
+                for catalog in catalogs:
+                    processed_fresh += repo.count_reusable_matches_for_resume(
+                        resume_fingerprint, owner_id=owner_id, tenant_id=catalog,
+                    )
+                    pending_matching += repo.count_pending_matching_jobs(
+                        resume_fingerprint,
+                        owner_id=owner_id,
+                        candidate_preferences=candidate_preferences,
+                        tenant_id=catalog,
+                    )
                 stats.update(
                     {
                         "jobs_matching_processed_fresh": int(processed_fresh),

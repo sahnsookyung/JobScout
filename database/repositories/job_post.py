@@ -12,7 +12,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from core.embedding_contract import current_embedding_space
-from database.database import RLS_TENANT_INFO_KEY, RLS_USER_INFO_KEY, current_database_tenant_id
+from database.database import session_database_identity
 from database.models import (
     JobMatch, JobPost, JobPostSource,
     JobRequirementUnit, JobRequirementUnitEmbedding,
@@ -77,10 +77,7 @@ TRUSTED_DESCRIPTION_INGEST_MODES = frozenset(
 class JobPostRepository(BaseRepository):
     def _batch_tenant_id(self) -> Optional[Any]:
         """Use the same identity pair as the transaction's RLS context."""
-        info = getattr(self.db, "info", None)
-        if isinstance(info, dict) and (RLS_TENANT_INFO_KEY in info or RLS_USER_INFO_KEY in info):
-            return info.get(RLS_TENANT_INFO_KEY)
-        return current_database_tenant_id()
+        return session_database_identity(self.db)[1]
 
     @staticmethod
     def _compute_next_retry_at(attempts: int, schedule: List[int]) -> datetime:
@@ -1182,7 +1179,7 @@ class JobPostRepository(BaseRepository):
             select(JobMatch.id)
             .where(
                 JobMatch.job_post_id == JobPost.id,
-                JobMatch.owner_id == (owner_id or SYSTEM_OWNER_ID),
+                JobMatch.owner_id == (owner_id or session_database_identity(self.db)[0] or SYSTEM_OWNER_ID),
                 JobMatch.tenant_id.is_not_distinct_from(JobPost.tenant_id),
                 JobMatch.resume_fingerprint == resume_fingerprint,
                 JobMatch.job_content_hash == JobPost.content_hash,
