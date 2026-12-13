@@ -21,6 +21,7 @@ from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional, List
 from datetime import datetime, timezone
 import logging
+import math
 import json
 import os
 import html
@@ -36,9 +37,19 @@ import ssl
 from urllib.parse import urljoin
 
 from core.auth import _current_environment
+from core.http_retry import parse_retry_after
 from notification.exceptions import NotificationConfigurationError, TerminalNotificationError, TransientNotificationError
 from notification.message_builder import NotificationMessageBuilder, JobNotificationContent
 from notification.runtime_config import get_notification_runtime_config
+
+
+def _retry_seconds(*hints: object) -> Optional[int]:
+    for value in hints:
+        if isinstance(value, (str, int, float)):
+            seconds = parse_retry_after(str(value))
+            if seconds:
+                return math.ceil(seconds)
+    return None
 
 
 class RateLimitException(Exception):
@@ -621,26 +632,15 @@ class DiscordChannel(NotificationChannel):
         """
         try:
             data = response.json()
-            retry_after = data.get('retry_after')
-            if retry_after is not None:
-                return int(float(retry_after))
         except Exception:
-            pass  # response body is not valid JSON; fall back to headers
-
-        # Check headers (X-RateLimit-Reset-After may have fractional seconds)
-        reset_after = response.headers.get('X-RateLimit-Reset-After')
-        if reset_after:
-            try:
-                return int(float(reset_after))
-            except (ValueError, TypeError):
-                pass
-        
-        retry_after_header = response.headers.get('Retry-After')
-        if retry_after_header:
-            try:
-                return int(retry_after_header)
-            except (ValueError, TypeError):
-                pass
+            data = None
+        seconds = _retry_seconds(
+            data.get("retry_after") if isinstance(data, dict) else None,
+            response.headers.get("X-RateLimit-Reset-After"),
+            response.headers.get("Retry-After"),
+        )
+        if seconds:
+            return seconds
         
         # Default fallback
         logger.warning("Could not parse Discord rate limit info, using default 60s")
@@ -758,21 +758,16 @@ class TelegramChannel(NotificationChannel):
         """
         try:
             data = response.json()
-            parameters = data.get('parameters', {})
-            retry_after = parameters.get('retry_after')
-            if retry_after is not None:
-                return int(retry_after)
         except Exception:
-            pass  # response body is not valid JSON; try alternate field
-
-        # Fallback: try description field
-        try:
-            data = response.json()
-            retry_after = data.get('retry_after')
-            if retry_after is not None:
-                return int(retry_after)
-        except Exception:
-            pass  # response body is not valid JSON; use default wait
+            data = None
+        parameters = data.get("parameters") if isinstance(data, dict) else None
+        seconds = _retry_seconds(
+            parameters.get("retry_after") if isinstance(parameters, dict) else None,
+            data.get("retry_after") if isinstance(data, dict) else None,
+            response.headers.get("Retry-After"),
+        )
+        if seconds:
+            return seconds
         
         # Default fallback
         logger.warning("Could not parse Telegram rate limit info, using default 60s")

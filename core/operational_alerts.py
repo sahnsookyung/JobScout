@@ -97,6 +97,8 @@ def _discord_retry(wait: int) -> Retry:
     # RQ reapplies the job TTL when scheduling. Keep the queued alert alive
     # through a long Retry-After plus its normal delivery window.
     if job := get_current_job():
+        # RQ truncates the scheduled timestamp to a whole second.
+        wait += 1
         job.ttl = wait + _COOLDOWN_SECONDS
     return Retry(max=2, interval=wait)
 
@@ -131,6 +133,7 @@ def deliver_incident(
         except ValueError:
             body = None
         wait = _seconds(body.get("retry_after")) if isinstance(body, dict) else None
+        wait = wait or _seconds(parse_retry_after(response.headers.get("X-RateLimit-Reset-After")))
         wait = wait or _seconds(parse_retry_after(response.headers.get("Retry-After"))) or 60
         return _discord_retry(wait)
     if response.status_code >= 500:

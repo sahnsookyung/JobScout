@@ -61,7 +61,7 @@ class TestRateLimitParsing:
         mock_response.headers = {'X-RateLimit-Reset-After': '2.5'}
 
         retry_after = channel._parse_rate_limit_response(mock_response)
-        assert retry_after == 2  # Should floor to 2 seconds
+        assert retry_after == 3
 
     def test_discord_rate_limit_retry_after_header(self):
         """Test parsing rate limit from Retry-After header."""
@@ -393,10 +393,11 @@ class TestNotificationRateLimiter:
         limiter = NotificationRateLimiter()
         limiter.set_rate_limit('discord', 60)
 
-        mock_redis.setex.assert_called_once()
-        call_args = mock_redis.setex.call_args[0]
-        assert call_args[0] == 'notification:rate_limit:discord'
-        assert call_args[1] > 60  # Includes buffer
+        mock_redis.eval.assert_called_once()
+        _, count, key, _, ttl = mock_redis.eval.call_args.args
+        assert count == 1
+        assert key == 'notification:rate_limit:discord'
+        assert ttl > 60
 
     @patch('notification.service.Redis')
     def test_get_wait_time_no_limit(self, mock_redis_class):

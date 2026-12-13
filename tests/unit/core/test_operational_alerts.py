@@ -131,6 +131,7 @@ def test_ops_never_fall_back_to_account_notifications(
     [
         (429, {"retry_after": 3.1}, {"Retry-After": "7"}, 4),
         (429, ValueError("invalid JSON"), {"Retry-After": "12"}, 12),
+        (429, {}, {"X-RateLimit-Reset-After": "1.25"}, 2),
         (429, {"retry_after": -1}, {"Retry-After": "not a delay"}, 60),
         (503, {}, {}, 60),
     ],
@@ -157,8 +158,8 @@ def test_long_webhook_backoff_does_not_expire_the_scheduled_job(
     mock_ops.post.return_value.status_code = 429
     mock_ops.post.return_value.json.return_value = {"retry_after": 1200}
     retry = alerts.deliver_incident("llm", "timeout", "nvidia", None)
-    assert retry.intervals == [1200]
-    assert job.ttl == 2100
+    assert retry.intervals == [1201]
+    assert job.ttl == 2101
 
 
 def test_ops_retry_transport_error_without_secret(

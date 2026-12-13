@@ -1111,8 +1111,8 @@ class TestNotificationRateLimiter:
         limiter.set_rate_limit("discord", 60)
         after = time.time()
 
-        mock_redis.setex.assert_called_once()
-        key, ttl, value = mock_redis.setex.call_args[0]
+        mock_redis.eval.assert_called_once()
+        _, _, key, value, ttl = mock_redis.eval.call_args.args
         assert key == "notification:rate_limit:discord"
         assert ttl == 65  # retry_after + 5 buffer
         stored_until = float(value)
@@ -1182,7 +1182,7 @@ class TestNotificationRateLimiter:
             retry_after = 600
             actual_wait = min(retry_after, 300)
             limiter.set_rate_limit('discord', actual_wait)
-            expiry = mock_redis.setex.call_args[0][1]
+            expiry = mock_redis.eval.call_args.args[-1]
             assert expiry <= 305  # 300 + 5s buffer
 
 
@@ -1592,7 +1592,7 @@ class TestNotificationServiceHelpers:
 
         settings_service.mark_test_result.assert_called_once()
 
-    def test_reschedule_notification_raises_on_enqueue_failure(self):
+    def test_reschedule_notification_raises_on_enqueue_failure(self, caplog):
         """_reschedule_notification wraps enqueue errors in RuntimeError so callers can record failure."""
         from notification.service import _reschedule_notification
 
@@ -1600,10 +1600,14 @@ class TestNotificationServiceHelpers:
         mock_job.origin = 'notifications'
         mock_job.connection = Mock()
 
-        with patch('notification.service.Queue') as mock_queue_class:
-            mock_queue_class.return_value.enqueue_in.side_effect = Exception("Redis gone")
-            with pytest.raises(RuntimeError, match="Reschedule failed"):
-                _reschedule_notification(NOTIFICATION_DATA, 30, mock_job, "transient_failure")
+        with patch("notification.service.Queue") as mock_queue_class, patch(
+            "notification.service._record_notification_failure",
+        ) as record:
+            mock_queue_class.return_value.enqueue_in.side_effect = Exception("private connection details")
+            with pytest.raises(RuntimeError, match="Reschedule failed") as caught:
+                _reschedule_notification(dict(NOTIFICATION_DATA), 30, mock_job, "transient_failure")
+        assert record.call_args.kwargs["failure_class"] == "notification_reschedule_failed"
+        assert "private connection details" not in caplog.text + str(caught.value)
 
 
 # ---------------------------------------------------------------------------

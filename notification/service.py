@@ -25,6 +25,7 @@ Usage:
 """
 
 import logging
+import hashlib
 import math
 import os
 import time
@@ -149,21 +150,47 @@ def _reschedule_notification(
     try:
         queue = Queue(current_job.origin, connection=current_job.connection)
         queue.enqueue_in(
-            timedelta(seconds=delay_seconds),
+            # RQ stores whole-second deadlines. Round up for provider cooldowns.
+            timedelta(seconds=delay_seconds + int(reason in {"rate_limited", "rate_limit_active"})),
             process_notification_task,
             notification_data,
             **_notification_queue_options(notification_data),
         )
-    except Exception as exc:
-        logger.exception(
-            "Failed to reschedule notification via %s in %ds (%s)",
-            current_job.origin, delay_seconds, reason,
+    except Exception:
+        logger.error("Notification reschedule failed (%s)", reason)
+        _record_notification_failure(
+            str(notification_data.get("origin_notification_id") or uuid.uuid4()),
+            notification_data,
+            "Notification queue could not schedule another attempt.",
+            failure_class="notification_reschedule_failed",
         )
-        raise RuntimeError(f"Reschedule failed: {exc}") from exc
+        raise RuntimeError("Reschedule failed") from None
     logger.info(
         "Rescheduled notification via %s in %ds (%s); worker released",
         current_job.origin, delay_seconds, reason,
     )
+
+
+def _rate_limit_scope(data: Dict[str, Any]) -> str:
+    """Keep unrelated Discord webhooks independent without storing webhook secrets."""
+    channel = data["channel_type"]
+    if channel != "discord":
+        return channel
+    if data.get("resolve_user_settings"):
+        # Per-user credentials are only resolved at delivery time.
+        target = f"owner:{data.get('user_id')}"
+    else:
+        target = str(data.get("recipient") or "").split("?", 1)[0].rstrip("/")
+    return f"discord:{hashlib.sha256(target.encode()).hexdigest()}"
+
+
+_EXTEND_NOTIFICATION_LIMIT = """
+local previous = tonumber(redis.call('GET', KEYS[1])) or 0
+if previous < tonumber(ARGV[1]) then
+    redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+end
+return 1
+"""
 
 
 class NotificationRateLimiter:
@@ -197,7 +224,7 @@ class NotificationRateLimiter:
             try:
                 key = f"{self.RATE_LIMIT_PREFIX}{channel_type}"
                 wait_until = time.time() + retry_after
-                redis.setex(key, retry_after + 5, str(wait_until))  # Store +5s buffer
+                redis.eval(_EXTEND_NOTIFICATION_LIMIT, 1, key, str(wait_until), retry_after + 5)
             except Exception:
                 logger.debug("Failed to persist notification rate limit", exc_info=True)
     
@@ -761,7 +788,9 @@ def _handle_rate_limit_exception(
     """Handle a RateLimitException raised during send."""
     retry_after = exc.retry_after or 60
     actual_wait = min(retry_after, max_wait_seconds)
-    rate_limiter.set_rate_limit(channel_type, actual_wait)
+    # The configured cap limits one deferral. Keep the full provider deadline
+    # so a second worker cannot send early when that interval ends.
+    rate_limiter.set_rate_limit(_rate_limit_scope(notification_data), retry_after)
 
     if rate_limit_retries >= MAX_RATE_LIMIT_RETRIES:
         logger.error(
@@ -876,7 +905,7 @@ def _process_notification_in_context(notification_data: Dict[str, Any]) -> str:
     rate_limiter = NotificationRateLimiter(redis_url, max_wait_seconds)
 
     # If a global rate limit is still active from a previous attempt, reschedule or fail fast.
-    wait_time = rate_limiter.get_wait_time(channel_type)
+    wait_time = rate_limiter.get_wait_time(_rate_limit_scope(notification_data))
     if wait_time > 0:
         result = _handle_preflight_rate_limit(
             notification_id, origin_id, notification_data, channel_type,
