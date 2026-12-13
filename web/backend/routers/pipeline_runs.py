@@ -7,7 +7,10 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from core.config_loader import load_config
 from core.ephemeral_quota import EphemeralQuotaExceeded, EphemeralQuotaUnavailable
+from core.llm.nvidia_catalog import CatalogReport, discover_nvidia_models
+from core.llm.nvidia_monitor import apply_outage_signals
 
 from ..dependencies import (
     TenantContext,
@@ -223,6 +226,15 @@ def get_llm_provider_status(
     _user: Annotated[object, Depends(require_platform_admin)],
 ) -> LlmProviderStatusResponse:
     return LlmProviderStatusResponse(**pipeline_run_ops_service.llm_provider_status())
+
+
+@router.get("/llm-evaluations/providers/alternatives", response_model=CatalogReport)
+def list_nvidia_alternatives(
+    _user: Annotated[object, Depends(require_platform_admin)],
+) -> CatalogReport:
+    """Read public catalog candidates without running inference or changing routing."""
+    config = load_config()
+    return apply_outage_signals(discover_nvidia_models(config), config.orchestrator.redis_url)
 
 
 @router.post(

@@ -179,7 +179,16 @@ def _llm_retry(**kwargs):
             except openai.APIError as exc:
                 from core.llm.provider_chain import classify_llm_provider_error, report_provider_failure
 
-                report_provider_failure(exc, classify_llm_provider_error(exc))
+                category = classify_llm_provider_error(exc)
+                if (
+                    category == "unsupported_model" and operation.__name__ == "extract_structured_data"
+                    and args and getattr(getattr(exc.request, "url", None), "host", None) == "integrate.api.nvidia.com"
+                    and getattr(args[0].client.base_url, "host", None) == "integrate.api.nvidia.com"
+                ):
+                    from core.llm.nvidia_monitor import note_unavailable_model
+
+                    note_unavailable_model(args[0].extraction_model)
+                report_provider_failure(exc, category)
                 raise
 
         return invoke

@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from core.config_loader import load_config
+from core.llm.nvidia_monitor import monitor_nvidia_catalog
 from core.llm_evaluation import MatchLlmEvaluationService, evaluation_identity_clause
 from database.database import SessionLocal, worker_database_context
 from database.models import (
@@ -1046,6 +1047,7 @@ def process_llm_recovery_sweep_task() -> dict[str, int | bool]:
                 max_pages=_recovery_sweep_max_pages(),
                 enqueue_reason="resume_sweep",
             )
+            monitor_nvidia_catalog()
         return {"paused": paused, "enqueued": enqueued}
     finally:
         try:

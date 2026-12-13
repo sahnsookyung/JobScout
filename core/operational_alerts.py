@@ -22,7 +22,9 @@ _WEBHOOK = re.compile(r"https://discord\.com/api/(?:v\d+/)?webhooks/\d+/[A-Za-z0
 _PROVIDERS = {"nvidia", "openai", "openai_compatible", "ollama", "gemini", "anthropic",
               "groq", "cerebras", "jobspy", "tokyodev", "japandev", "redis", "other"}
 _GUIDANCE = {
-    "unsupported_model": "The model is unavailable. Check its lifecycle and switch to a tested model.",
+    "unsupported_model": "The model is unavailable. Check alternatives in Job Management and test a replacement.",
+    "catalog_update": "A configured model is unlisted or a higher version is available. Review NVIDIA alternatives in Job Management.",
+    "delivery_test": "Staging notification test. No action is required.",
     "endpoint_not_found": "The provider route was not found. Verify the API base URL and version.",
     "invalid_auth": "The provider rejected access. Check credentials and permissions.",
     "provider_quota": "The provider quota is exhausted. Check billing and the reset window.",
@@ -137,3 +139,19 @@ def deliver_incident(
     if not 200 <= response.status_code < 300:
         raise RuntimeError(f"Discord refused the operator alert (HTTP {response.status_code})")
     return None
+
+
+def operator_delivery_probe() -> str:
+    """Run on a staging worker. The producer receives only a bounded outcome."""
+    from notification.runtime_config import get_notification_runtime_config
+
+    if os.getenv("JOBSCOUT_ENV") != "staging" or not _enabled() or get_notification_runtime_config().dry_run:
+        return "disabled"
+    try:
+        retry = deliver_incident("llm", "delivery_test", "other", None)
+    except ValueError:
+        return "unconfigured"
+    except RuntimeError:
+        return "refused"
+    # Don't reschedule a staging test. One explicit request gets one attempt.
+    return "retry_later" if retry else "accepted"
