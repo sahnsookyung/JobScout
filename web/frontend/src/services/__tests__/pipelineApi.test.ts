@@ -63,7 +63,13 @@ describe('pipelineApi', () => {
         expect(mockGet).toHaveBeenCalledWith('/cloud/integrations', {
             validateStatus: expect.any(Function),
         });
-        expect(mockGet.mock.calls[0][1].validateStatus(499)).toBe(true);
+        for (const [_, config] of mockGet.mock.calls) {
+            expect(config.validateStatus(200)).toBe(true);
+            expect(config.validateStatus(404)).toBe(true);
+            expect(config.validateStatus(401)).toBe(false);
+            expect(config.validateStatus(403)).toBe(false);
+            expect(config.validateStatus(429)).toBe(false);
+        }
         expect(mockGet.mock.calls[0][1].validateStatus(500)).toBe(false);
         expect(mockPatch).toHaveBeenCalledWith('/cloud/integrations/integration-1', { status: 'disabled' });
         expect(mockDelete).toHaveBeenCalledWith('/cloud/integrations/integration-1');
@@ -71,13 +77,11 @@ describe('pipelineApi', () => {
         expect(mockGet).toHaveBeenCalledWith('/cloud/integrations/sources', {
             validateStatus: expect.any(Function),
         });
-        expect(mockGet.mock.calls[1][1].validateStatus(499)).toBe(true);
         expect(mockGet.mock.calls[1][1].validateStatus(500)).toBe(false);
         expect(mockPost).toHaveBeenCalledWith('/cloud/integrations/sources/discover', { display_name: 'Acme' });
         expect(mockGet).toHaveBeenCalledWith('/cloud/integrations/sources/history', {
             validateStatus: expect.any(Function),
         });
-        expect(mockGet.mock.calls[2][1].validateStatus(499)).toBe(true);
         expect(mockGet.mock.calls[2][1].validateStatus(500)).toBe(false);
         expect(mockPost).toHaveBeenCalledWith('/cloud/integrations/sources', { display_name: 'Acme' });
         expect(mockPatch).toHaveBeenCalledWith('/cloud/integrations/sources/source-1', { status: 'active' });

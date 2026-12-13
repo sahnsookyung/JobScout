@@ -5,6 +5,7 @@ import { useStats } from '@/hooks/useStats';
 import { toast } from 'sonner';
 import { privateQuerySignal } from '@/services/queryClient';
 import { getResumeFilename } from '@/utils/indexedDB';
+import { requestErrorMessage } from '@/utils/requestFeedback';
 import { RESUME_MAX_SIZE, RESUME_MAX_SIZE_MB } from '@shared/constants';
 import { POLICY_PRESET_VALUES } from '@/utils/constants';
 import { DashboardWrapper } from './DashboardWrapper';
@@ -47,6 +48,7 @@ export const DashboardControls: React.FC<DashboardControlsProps> = ({
         isPreparingResume,
         resumeProcessingStep,
         resumeProcessingStatus,
+        resumeProgressError,
         uploadResume,
         connectionState,
         sseError,
@@ -95,14 +97,14 @@ export const DashboardControls: React.FC<DashboardControlsProps> = ({
             }
         } catch (error) {
             if (scope.aborted) return;
-            const message = error instanceof Error ? error.message : 'Unknown error';
+            const message = requestErrorMessage(error, 'Unknown error');
             toast.error(`Resume upload failed: ${message}`);
         } finally {
             if (fileInputRef.current) fileInputRef.current.value = '';
         }
     };
 
-    const statusData = status ?? resumeProcessingStatus;
+    const statusData = isRunning ? status : resumeProcessingStatus ?? (resumeProgressError ? null : status);
     const hasStatus = statusData !== null && statusData !== undefined;
     const isRunningStatus = hasStatus && ['pending', 'running', 'processing'].includes(statusData?.status ?? '');
     const isCancellationRequested = hasStatus && statusData?.status === 'cancellation_requested';
@@ -150,6 +152,11 @@ export const DashboardControls: React.FC<DashboardControlsProps> = ({
                     <JobInventoryPanel stats={stats} />
                 </Suspense>
             ) : null}
+            {resumeProgressError && (
+                <p role="alert" className="mt-4 border-l-2 border-warn pl-3 text-[13px] text-ink">
+                    Resume progress unavailable. {resumeProgressError} Use Run matching to check the saved resume again.
+                </p>
+            )}
             {showStatusBanner && statusData && (
                 <StatusBanner
                     {...statusData}

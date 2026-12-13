@@ -61,7 +61,7 @@ export const pipelineApi = {
 
     getCloudIntegrations: () =>
         apiClient.get<CloudIntegration[]>('/cloud/integrations', {
-            validateStatus: (status) => status < 500,
+            validateStatus: (status) => status === 200 || status === 404,
         }),
 
     updateCloudIntegration: (integrationId: string, payload: IntegrationUpdateRequest) =>
@@ -75,7 +75,7 @@ export const pipelineApi = {
 
     getUserAtsSources: () =>
         apiClient.get<UserAtsSource[]>('/cloud/integrations/sources', {
-            validateStatus: (status) => status < 500,
+            validateStatus: (status) => status === 200 || status === 404,
         }),
 
     discoverAtsSources: (payload: AtsSourceCreateRequest) =>
@@ -83,7 +83,7 @@ export const pipelineApi = {
 
     getUserAtsSourceHistory: () =>
         apiClient.get<AtsSourceHistoryEvent[]>('/cloud/integrations/sources/history', {
-            validateStatus: (status) => status < 500,
+            validateStatus: (status) => status === 200 || status === 404,
         }),
 
     createUserAtsSource: (payload: AtsSourceCreateRequest) =>

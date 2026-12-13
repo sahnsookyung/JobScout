@@ -208,13 +208,13 @@ export class NormalizedApiError extends Error {
     detail?: string;
     fields?: ApiFieldError[];
     originalError: AxiosError;
+    retryable?: boolean;
+    retry_after_seconds?: number;
+    failure_class?: string;
+    warnings?: string[];
 
-    constructor(args: {
-        message: string;
-        code: string;
+    constructor(args: ApiErrorResponse & {
         status?: number;
-        detail?: string;
-        fields?: ApiFieldError[];
         originalError: AxiosError;
     }) {
         super(args.message);
@@ -224,6 +224,12 @@ export class NormalizedApiError extends Error {
         this.detail = args.detail;
         this.fields = args.fields;
         this.originalError = args.originalError;
+        this.retryable = typeof args.retryable === 'boolean' ? args.retryable : undefined;
+        this.failure_class = typeof args.failure_class === 'string' ? args.failure_class : undefined;
+        this.warnings = Array.isArray(args.warnings)
+            ? args.warnings.filter((message) => typeof message === 'string') : undefined;
+        const delay = Number(args.retry_after_seconds ?? args.originalError.response?.headers?.['retry-after']);
+        this.retry_after_seconds = delay > 0 && Number.isFinite(delay) ? Math.ceil(delay) : undefined;
     }
 }
 
@@ -251,7 +257,9 @@ function extractValidationFields(detail: unknown): ApiFieldError[] | undefined {
 
 function normalizeApiError(error: AxiosError): NormalizedApiError {
     const status = error.response?.status;
-    const data = error.response?.data;
+    const payload = error.response?.data;
+    const data = isRecord(payload) && isRecord(payload.detail) && !Array.isArray(payload.detail)
+        ? { ...payload, ...payload.detail } : payload;
     const fallbackCode = status ? `common.http.${status}` : 'common.network.request_failed';
 
     if (isRecord(data) && typeof data['code'] === 'string' && typeof data['message'] === 'string') {
@@ -260,8 +268,12 @@ function normalizeApiError(error: AxiosError): NormalizedApiError {
             message: apiError.message,
             code: apiError.code,
             status,
-            detail: apiError.detail,
+            detail: typeof apiError.detail === 'string' ? apiError.detail : undefined,
             fields: apiError.fields,
+            retryable: apiError.retryable,
+            retry_after_seconds: apiError.retry_after_seconds,
+            warnings: apiError.warnings,
+            failure_class: apiError.failure_class,
             originalError: error,
         });
     }

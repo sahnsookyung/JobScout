@@ -560,6 +560,28 @@ describe('DashboardControls', () => {
     });
 
     describe('stats and status', () => {
+        it('shows the new resume failure over an older completed run', () => {
+            mockUsePipeline.mockReturnValue({
+                status: { status: 'completed', stats: { jobs_seen: 0 } },
+                resumeProcessingStatus: {
+                    status: 'failed',
+                    failure: { user_message: 'Model unavailable.', retryable: true, retry_after_seconds: 40 },
+                },
+            });
+            render(<DashboardControls includeManagementSections={false} />, { wrapper: createWrapper() });
+            expect(screen.getByRole('alert')).toHaveTextContent('Model unavailable. Try again in 40s.');
+            expect(screen.queryByText(/No jobs are currently available/)).not.toBeInTheDocument();
+        });
+
+        it('does not infer an empty catalog when a partial run has source warnings', () => {
+            mockUsePipeline.mockReturnValue({
+                status: { status: 'completed', warnings: [{ code: 'partial', message: 'Only one source responded.' }] },
+            });
+            render(<DashboardControls includeManagementSections={false} />, { wrapper: createWrapper() });
+            expect(screen.getByText('Only one source responded.')).toBeInTheDocument();
+            expect(screen.queryByText(/No jobs are currently available/)).not.toBeInTheDocument();
+        });
+
         it('renders non-zero stats and the idle action label', () => {
             mockUseStats.mockReturnValue({
                 data: {
@@ -686,6 +708,89 @@ describe('DashboardControls', () => {
             await waitFor(() => {
                 expect(toast.success).toHaveBeenCalledWith('2 jobs imported from Tokyodev');
             });
+        });
+
+        it('reports partial fetch counts and warnings instead of a success toast', async () => {
+            mockPipelineApi.fetchSource.mockResolvedValueOnce({ data: {
+                success: true, source: 'tokyodev', status: 'partial', imported_count: 2,
+                warnings: ['One page timed out.'],
+            } });
+            render(<DashboardControls />, { wrapper: createWrapper() });
+            await userEvent.click(await screen.findByRole('button', { name: 'Fetch now' }));
+            await waitFor(() => expect(toast).toHaveBeenCalledWith(
+                'Partial fetch. 2 jobs imported from Tokyodev. One page timed out.',
+            ));
+            expect(toast.success).not.toHaveBeenCalled();
+        });
+
+        it('keeps a partial import visible when the catalog reloads', async () => {
+            mockPipelineApi.getSources.mockResolvedValueOnce({ data: {
+                success: true, total_count: 1, sources: [{
+                    site_type: 'tokyodev', display_name: 'TokyoDev', tags: [], search_keywords: [],
+                    fetch_mode: 'seed_website', options: {}, results_wanted: 30,
+                    external_fetch_status: { enabled: true, configured: true, status: 'partial' },
+                }],
+            } });
+            render(<DashboardControls />, { wrapper: createWrapper() });
+            expect(await screen.findByText('Partial fetch')).toHaveClass('bg-warn-soft');
+            expect(screen.queryByText('Worker unconfigured')).not.toBeInTheDocument();
+        });
+
+        it.each([
+            ['external_seed_disabled_by_deployment_policy', 'External seed fetching is disabled by deployment policy.'],
+            ['external_seed_disabled', 'External seed fetching is disabled.'],
+            ['external_seed_source_not_allowed', 'External seed fetching is not enabled for this source.'],
+        ])('preserves the source configuration error for %s', async (code, message) => {
+            mockPipelineApi.fetchSource.mockRejectedValueOnce(Object.assign(new Error(message), {
+                code, status: 403, retryable: false,
+            }));
+            render(<DashboardControls />, { wrapper: createWrapper() });
+            await userEvent.click(await screen.findByRole('button', { name: 'Fetch now' }));
+            await waitFor(() => expect(toast.error).toHaveBeenCalledWith(`Source fetch failed: ${message}`));
+        });
+
+        it('disables a seed fetch until the source cooldown expires', async () => {
+            mockPipelineApi.getSources.mockResolvedValueOnce({ data: {
+                success: true, total_count: 1, sources: [{
+                    site_type: 'tokyodev', display_name: 'TokyoDev', tags: [], search_keywords: [],
+                    fetch_mode: 'seed_website', options: {}, results_wanted: 30,
+                    external_fetch_status: {
+                        enabled: true, configured: true, status: 'rate_limited',
+                        next_eligible_at: new Date(Date.now() + 60_000).toISOString(),
+                    },
+                }],
+            } });
+            render(<DashboardControls />, { wrapper: createWrapper() });
+            expect(await screen.findByText(/Next fetch available/)).toBeInTheDocument();
+            expect(screen.getByRole('button', { name: 'Fetch now' })).toBeDisabled();
+        });
+
+        it('reports a failed workspace sync instead of zero imported jobs', async () => {
+            mockPipelineApi.syncCloudIntegration.mockResolvedValueOnce({ data: {
+                status: 'failed', jobs_imported: 0, provider: 'lever',
+                error_summary: 'Board unavailable.', retry_after_seconds: 90,
+            } });
+            render(<DashboardControls />, { wrapper: createWrapper() });
+            const card = (await screen.findByText('HubSpot')).closest('div[class*="group"]') as HTMLElement;
+            await userEvent.click(within(card).getByRole('button', { name: /sync/i }));
+            await waitFor(() => expect(toast.error).toHaveBeenCalledWith('ATS sync failed: Board unavailable. Try again in 2 min.'));
+            expect(toast.success).not.toHaveBeenCalled();
+        });
+
+        it('does not invent an empty catalog or retry inaccessible sources', async () => {
+            mockPipelineApi.getSources.mockResolvedValueOnce({ data: { success: false, sources: [], message: 'Catalog offline.' } });
+            mockPipelineApi.getCloudIntegrations.mockRejectedValueOnce(Object.assign(new Error('Denied'), { status: 403 }));
+            mockPipelineApi.getUserAtsSources.mockResolvedValueOnce({ status: 404 });
+            render(<DashboardControls />, { wrapper: createWrapper() });
+            const alert = await screen.findByRole('alert');
+            expect(alert).toHaveTextContent('Catalog offline.');
+            expect(alert).toHaveTextContent('Check your workspace permissions.');
+            expect(screen.queryByText('No job sources configured.')).not.toBeInTheDocument();
+            await userEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+            await screen.findByText('TokyoDev');
+            expect(mockPipelineApi.getSources).toHaveBeenCalledTimes(2);
+            expect(mockPipelineApi.getCloudIntegrations).toHaveBeenCalledTimes(1);
+            expect(mockPipelineApi.getUserAtsSources).toHaveBeenCalledTimes(1);
         });
 
         it('does not render private or missing source URLs as empty links', async () => {

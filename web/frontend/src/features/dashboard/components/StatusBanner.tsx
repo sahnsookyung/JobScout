@@ -11,6 +11,7 @@ import {
     TriangleAlert,
 } from 'lucide-react';
 import type { PipelineStats, ProcessingFailure, ProcessingProgress, ProcessingWarning } from '@/types/api';
+import { requestErrorMessage } from '@/utils/requestFeedback';
 
 export interface StatusBannerProps {
     status: string;
@@ -81,10 +82,11 @@ function emptyStateMessage(stats: PipelineStats | undefined, savedCount: number,
     const pendingMatching = numStat(stats, 'jobs_pending_matching');
     const candidates = numStat(stats, 'candidates_considered');
 
-    if (jobsSeen === 0) return 'No jobs are currently available from enabled sources.';
     if (ready === 0 && pending > 0) return 'Jobs are still being prepared for matching.';
     if (pendingMatching > 0) return 'Matching is continuing in smaller pages.';
     if (candidates > 0) return 'Matches were found, but none passed the current save threshold.';
+    if (typeof stats?.jobs_seen !== 'number') return null;
+    if (jobsSeen === 0) return 'No jobs are currently available from enabled sources.';
     return 'No matching candidates were available for this resume.';
 }
 
@@ -123,7 +125,7 @@ export const StatusBanner: React.FC<StatusBannerProps> = ({
     const saved = saved_count ?? numStat(stats, 'matches_saved');
     const selected = matches_count ?? numStat(stats, 'matches_selected');
     const notified = notified_count ?? numStat(stats, 'notifications_sent');
-    const emptyMessage = emptyStateMessage(stats, saved, status);
+    const emptyMessage = warnings.length || stale_due_to_newer_upload || failure ? null : emptyStateMessage(stats, saved, status);
     const warningCount = warnings.length;
     const pendingMatching = numStat(stats, 'jobs_pending_matching');
     const processedFresh = numStat(stats, 'jobs_matching_processed_fresh');
@@ -266,11 +268,9 @@ export const StatusBanner: React.FC<StatusBannerProps> = ({
                 {isFailed && (
                     <div>
                         <p className="mt-1 text-[13px] text-ink">This run didn't finish.</p>
-                        {(failure?.user_message || error) && (
-                            <p className="mt-2 border border-warn/40 bg-warn-soft px-3 py-2 text-[13px] text-ink-soft">
-                                {failure?.user_message ?? error}
-                            </p>
-                        )}
+                        <p role="alert" className="mt-2 border border-warn/40 bg-warn-soft px-3 py-2 text-[13px] text-ink-soft">
+                            {requestErrorMessage(failure, failure?.user_message || error || 'Check the run details for the last completed step.')}
+                        </p>
                     </div>
                 )}
                 {isCancelled && (

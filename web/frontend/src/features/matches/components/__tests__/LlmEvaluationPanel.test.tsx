@@ -109,6 +109,38 @@ describe('LlmEvaluationPanel', () => {
         vi.mocked(matchesApi.deleteLlmEvaluation).mockResolvedValue({ data: {} } as never);
     });
 
+    it('shows a read failure and recovery hint without inviting a duplicate generation', async () => {
+        vi.mocked(matchesApi.getLlmEvaluations).mockRejectedValueOnce(
+            Object.assign(new Error('Model unavailable.'), { retryable: true, retry_after_seconds: 45 }),
+        );
+        renderPanel();
+        expect(await screen.findByRole('alert')).toHaveTextContent('Model unavailable. Try again in 45s.');
+        expect(screen.queryByText('Not judged')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Generate LLM evaluation' })).toBeDisabled();
+        expect(matchesApi.getLlmEvaluations).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a stale evaluation retry and avoids raw provider text', async () => {
+        mockFailedEvaluation('llm_judge_provider_timeout', 'raw', { retryable: true, stale_status: 'stale' });
+        renderPanel();
+        expect(await screen.findByRole('alert')).toHaveTextContent('older input');
+        expect(screen.getByRole('button', { name: 'Retry LLM evaluation' })).toBeDisabled();
+        expect(screen.queryByText('raw')).not.toBeInTheDocument();
+    });
+
+    it.each([
+        ['llm_judge_invalid_credentials', 'API key'],
+        ['llm_judge_unsupported_model', 'select a supported model'],
+        ['llm_judge_endpoint_not_found', 'check the API URL'],
+        ['llm_judge_provider_quota', 'quota'],
+    ])('explains %s without offering an immediate retry', async (code, guidance) => {
+        mockFailedEvaluation(code, 'raw provider error');
+        renderPanel();
+        expect(await screen.findByRole('alert')).toHaveTextContent(guidance);
+        expect(screen.queryByText('raw provider error')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Retry LLM evaluation' })).toBeDisabled();
+    });
+
     it('shows queued auto top-N lifecycle copy', async () => {
         vi.mocked(matchesApi.getLlmEvaluations).mockResolvedValue({
             data: {
@@ -147,7 +179,7 @@ describe('LlmEvaluationPanel', () => {
         ).toBeGreaterThan(0);
     });
 
-    it('retries retryable failures through the match API', async () => {
+    it('allows a manual retry through the match API after the deadline', async () => {
         vi.mocked(matchesApi.getLlmEvaluations).mockResolvedValue({
             data: {
                 success: true,
@@ -170,7 +202,8 @@ describe('LlmEvaluationPanel', () => {
                         schema_version: '1',
                         error_code: 'llm_judge_provider_timeout',
                         retryable: true,
-                        retry_after_seconds: 40,
+                        next_retry_at: new Date(Date.now() - 10_000).toISOString(),
+                        retry_after_seconds: 0,
                         queued_reason: 'retry_now',
                         queue_state: 'failed',
                         provider_status_message: 'provider timed out',
@@ -208,9 +241,9 @@ describe('LlmEvaluationPanel', () => {
         renderPanel();
 
         expect(
-            await screen.findByText(/providers were temporarily unavailable.*automatic retry is expected in about 40s/i),
+            await screen.findByText(/providers were temporarily unavailable.*Use Retry to queue another attempt/i),
         ).toBeInTheDocument();
-        expect(screen.getAllByText(/automatic retry is expected in about 40s/i)).toHaveLength(1);
+        expect(screen.queryByText(/automatic retry/i)).not.toBeInTheDocument();
         expect(screen.queryByText(/provider timed out/i)).not.toBeInTheDocument();
         expect(screen.queryByText(/Retry queued/i)).not.toBeInTheDocument();
         expect(screen.getAllByText(/^failed$/i)).toHaveLength(1);
@@ -300,17 +333,68 @@ describe('LlmEvaluationPanel', () => {
         expect(screen.queryByText(/Waiting for the review to finish/i)).not.toBeInTheDocument();
     });
 
-    it('shows the scheduled time for an automatic retry', async () => {
+    it.each(['scheduled', 'deferred'])('shows an automatic retry only when the queue reports %s', async (queueState) => {
         mockFailedEvaluation('llm_judge_input_too_large', 'raw input error', {
             retryable: true,
-            next_retry_at: '2030-01-02T03:04:05Z',
+            queue_state: queueState,
+            next_retry_at: new Date(Date.now() + 60_000).toISOString(),
         });
 
         renderPanel();
 
-        expect(await screen.findByText(/automatic retry is scheduled for/i)).toBeInTheDocument();
-        expect(screen.getByText(/use Retry to queue it now/i)).toBeInTheDocument();
+        expect(await screen.findByText(/automatic retry is queued for no earlier than/i)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Retry LLM evaluation' })).toBeDisabled();
         expect(screen.queryByText(/raw input error/i)).not.toBeInTheDocument();
+    });
+
+    it('treats a provider deadline as a minimum wait without promising an automatic retry', async () => {
+        mockFailedEvaluation('llm_judge_token_quota_exceeded', 'raw', {
+            retryable: true,
+            queue_state: 'failed',
+            next_retry_at: new Date(Date.now() + 60_000).toISOString(),
+            retry_after_seconds: 60,
+        });
+        renderPanel();
+        expect(await screen.findByRole('alert')).toHaveTextContent(/wait until .* before retrying/i);
+        expect(screen.queryByText(/automatic retry|queue it now/i)).not.toBeInTheDocument();
+        for (const action of ['Retry', 'Generate', 'Regenerate']) {
+            const button = screen.getByRole('button', { name: `${action} LLM evaluation` });
+            expect(button).toBeDisabled();
+            fireEvent.click(button);
+        }
+        expect(matchesApi.retryLlmEvaluation).not.toHaveBeenCalled();
+        expect(matchesApi.generateLlmEvaluation).not.toHaveBeenCalled();
+    });
+
+    it('enables manual retry after a relative wait without another request', async () => {
+        mockFailedEvaluation('llm_judge_provider_timeout', 'raw', { retryable: true, retry_after_seconds: 1 });
+        renderPanel();
+        expect(await screen.findByRole('alert')).toHaveTextContent(/wait until .* before retrying/i);
+        expect(screen.queryByText(/automatic retry/i)).not.toBeInTheDocument();
+        const button = screen.getByRole('button', { name: 'Retry LLM evaluation' });
+        expect(button).toBeDisabled();
+        await waitFor(() => expect(button).toBeEnabled(), { timeout: 2500 });
+        expect(screen.getByRole('alert')).toHaveTextContent('Use Retry to queue another attempt');
+        expect(matchesApi.getLlmEvaluations).toHaveBeenCalledTimes(1);
+        expect(matchesApi.retryLlmEvaluation).not.toHaveBeenCalled();
+    });
+
+    it('honors a newer cooldown returned by the retry request', async () => {
+        mockFailedEvaluation('llm_judge_provider_timeout', 'raw', { retryable: true });
+        vi.mocked(matchesApi.retryLlmEvaluation).mockRejectedValueOnce(
+            Object.assign(new Error('The provider is temporarily unavailable.'), {
+                code: 'llm.provider_cooldown', status: 429, retry_after_seconds: 45,
+            }),
+        );
+        renderPanel();
+        expect(await screen.findByRole('alert')).toHaveTextContent('Use Retry to queue another attempt');
+        const button = screen.getByRole('button', { name: 'Retry LLM evaluation' });
+        fireEvent.click(button);
+        await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/wait until .* before retrying/i));
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+        expect(matchesApi.retryLlmEvaluation).toHaveBeenCalledTimes(1);
+        expect(toast.error).toHaveBeenCalledWith('The provider is temporarily unavailable. Try again in 45s.');
     });
 
     it('gives safe manual retry guidance when no retry time is available', async () => {

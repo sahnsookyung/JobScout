@@ -189,6 +189,7 @@ export interface MatchLlmEvaluation {
     prompt_version: string;
     schema_version: string;
     error_code?: string | null;
+    message?: string | null;
     retryable: boolean;
     queued_reason?: string | null;
     queue_job_id?: string | null;
@@ -677,6 +678,7 @@ export interface ProcessingFailure {
     user_message: string;
     retryable: boolean;
     next_action?: string | null;
+    retry_after_seconds?: number | null;
 }
 
 export interface PipelineStats {
@@ -854,6 +856,10 @@ export interface ApiErrorResponse {
     message: string;
     detail?: string;
     fields?: ApiFieldError[];
+    retryable?: boolean;
+    retry_after_seconds?: number | null;
+    failure_class?: string | null;
+    warnings?: string[];
 }
 
 export interface CloudUser {
@@ -962,6 +968,8 @@ export interface FetchSource {
 
 export interface FetchSourcesResponse {
     success: boolean;
+    warnings?: string[];
+    message?: string;
     jobspy_url?: string | null;
     api_based_fetching: boolean;
     search_query?: string | null;
@@ -979,6 +987,10 @@ export interface SourceFetchResponse {
     imported_count: number;
     skipped_count: number;
     warnings: string[];
+    code?: string;
+    message?: string;
+    retryable?: boolean;
+    retry_after_seconds?: number | null;
     next_eligible_at?: string | null;
     failure_class?: string | null;
     budget_remaining?: number | null;
@@ -1087,6 +1099,8 @@ export interface SyncRunResponse {
     completed_at?: string | null;
     duration_seconds?: number | null;
     error_summary?: string | null;
+    warnings?: string[];
+    retry_after_seconds?: number | null;
     is_manual?: boolean | null;
     dedupe_fingerprint_count: number;
 }

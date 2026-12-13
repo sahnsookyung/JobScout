@@ -482,6 +482,18 @@ describe('apiClient', () => {
     });
 
     describe('response interceptor', () => {
+        it.each([true, false])('keeps source and model recovery details on nested = %s errors', async (nested) => {
+            const payload = {
+                code: 'source.rate_limited', message: 'Source is cooling down.', retryable: true,
+                retry_after_seconds: 35, warnings: ['Only one board loaded.'], failure_class: 'rate_limited',
+            };
+            const error = createMockError({
+                status: 429, message: 'Unhelpful error', data: nested ? { detail: payload } : payload,
+            });
+            const { responseHandler } = getMockHandlers();
+            await expect(responseHandler.rejected(error)).rejects.toMatchObject(payload);
+        });
+
         it('discards old workspace responses and delayed unauthorized errors after a new login', async () => {
             vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
             const listener = vi.fn();

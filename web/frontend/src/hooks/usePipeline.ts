@@ -5,6 +5,7 @@ import { privateQuerySignal } from '@/services/queryClient';
 import { usePipelineEvents } from './usePipelineEvents';
 import { getResumeHash, getResume, saveResume } from '@/utils/indexedDB';
 import { computeFileHash } from '@/utils/fileUtils';
+import { requestErrorMessage } from '@/utils/requestFeedback';
 import React from 'react';
 import type { PipelineStatusResponse, ResumeStatusResponse } from '@/types/api';
 
@@ -16,7 +17,7 @@ async function pollResumeProcessing(taskId: string, scope: AbortSignal): Promise
         const resp = await pipelineApi.getResumeStatus(taskId);
         scope.throwIfAborted();
         const { status } = resp.data;
-        if (status === 'completed' || status === 'failed') return resp.data;
+        if (status === 'completed' || status === 'failed' || status === 'cancelled') return resp.data;
     }
     return null;
 }
@@ -29,6 +30,8 @@ export const usePipeline = () => {
     const [pendingTaskId, setPendingTaskId] = React.useState<string | null>(null);
     const [terminalStatus, setTerminalStatus] = React.useState<PipelineStatusResponse | null>(null);
     const [pendingResumeTaskId, setPendingResumeTaskId] = React.useState<string | null>(null);
+    const [resumeFailure, setResumeFailure] = React.useState<ResumeStatusResponse | null>(null);
+    const [resumeProgressError, setResumeProgressError] = React.useState<string | null>(null);
     const [isUploading, setIsUploading] = React.useState(false);
     const [isRunningPreflight, setIsRunningPreflight] = React.useState(false);
 
@@ -54,6 +57,8 @@ export const usePipeline = () => {
     } = usePipelineEvents(taskIdForSSE);
 
     const trackTask = React.useCallback((taskId: string) => {
+        setResumeFailure(null);
+        setResumeProgressError(null);
         setTerminalStatus((previous) => previous?.task_id === taskId ? previous : null);
         setPendingTaskId(taskId);
     }, []);
@@ -100,35 +105,47 @@ export const usePipeline = () => {
         ?? optimisticPendingStatus;
 
     // Poll resume processing status after explicit upload with a background task
-    const { data: resumeProcessingStatus } = useQuery({
+    const { data: resumeProcessingStatus, error: resumePollError } = useQuery({
         queryKey: ['resume', 'processing', pendingResumeTaskId],
         queryFn: async () => {
             const resp = await pipelineApi.getResumeStatus(pendingResumeTaskId!);
             return resp.data;
         },
         enabled: pendingResumeTaskId !== null,
+        retry: false,
         refetchInterval: (query) => {
             const s = query.state.data?.status;
-            return s === 'completed' || s === 'failed' ? false : 2000;
+            return query.state.status === 'error' || s === 'completed' || s === 'failed' || s === 'cancelled'
+                ? false : 2000;
         },
     });
 
     React.useEffect(() => {
+        if (!pendingResumeTaskId || scope.aborted) return;
+        if (resumePollError) {
+            setResumeProgressError(requestErrorMessage(resumePollError, 'Unable to read resume progress.'));
+            setPendingResumeTaskId(null);
+            return;
+        }
+        if (resumeProcessingStatus?.status === 'failed' || resumeProcessingStatus?.status === 'cancelled') {
+            setResumeFailure(resumeProcessingStatus);
+            setPendingResumeTaskId(null);
+            return;
+        }
         if (resumeProcessingStatus?.matching_task_id) {
             trackTask(resumeProcessingStatus.matching_task_id);
             queryClient.invalidateQueries({ queryKey: ['pipeline', 'active'] });
         }
-        if (
-            resumeProcessingStatus?.status === 'completed' ||
-            resumeProcessingStatus?.status === 'failed'
-        ) {
+        if (resumeProcessingStatus?.status === 'completed') {
             setPendingResumeTaskId(null);
         }
     }, [
         queryClient,
         trackTask,
-        resumeProcessingStatus?.matching_task_id,
-        resumeProcessingStatus?.status,
+        pendingResumeTaskId,
+        resumePollError,
+        resumeProcessingStatus,
+        scope,
     ]);
 
     const runPipelineMutation = usePrivateMutation({
@@ -195,6 +212,8 @@ export const usePipeline = () => {
         file: File
     ): Promise<{ alreadyExists: boolean; message: string }> => {
         setIsUploading(true);
+        setResumeFailure(null);
+        setResumeProgressError(null);
         try {
             const hash = await computeFileHash(file);
             scope.throwIfAborted();
@@ -234,6 +253,9 @@ export const usePipeline = () => {
             }
             scope.throwIfAborted();
 
+            if (uploadResp.data.success === false || uploadResp.data.status === 'failed') {
+                throw new Error(uploadResp.data.failure?.user_message || uploadResp.data.message || 'Resume processing failed.');
+            }
             if (uploadResp.data.task_id) {
                 setPendingResumeTaskId(uploadResp.data.task_id);
             }
@@ -262,6 +284,8 @@ export const usePipeline = () => {
                 return;
             }
 
+            setResumeFailure(null);
+            setResumeProgressError(null);
             scope.throwIfAborted();
             let eligibility = (await pipelineApi.getResumeEligibility()).data;
             scope.throwIfAborted();
@@ -289,11 +313,23 @@ export const usePipeline = () => {
 
                 const uploadResp = await pipelineApi.uploadResume(blob as File, hash);
                 scope.throwIfAborted();
+                if (uploadResp.data.success === false || uploadResp.data.status === 'failed') {
+                    onError?.(uploadResp.data.failure?.user_message || uploadResp.data.message || 'Resume processing failed.');
+                    return;
+                }
                 if (uploadResp.data.task_id) {
-                    setPendingResumeTaskId(uploadResp.data.task_id);
+                    // The preflight owns this poll until it completes or hands off to the observer.
                     const resumeStatus = await pollResumeProcessing(uploadResp.data.task_id, scope);
                     scope.throwIfAborted();
-                    if (resumeStatus?.matching_task_id) {
+                    if (!resumeStatus) {
+                        setPendingResumeTaskId(uploadResp.data.task_id);
+                        return;
+                    }
+                    if (resumeStatus.status === 'failed' || resumeStatus.status === 'cancelled') {
+                        setResumeFailure(resumeStatus);
+                        return;
+                    }
+                    if (resumeStatus.matching_task_id) {
                         trackTask(resumeStatus.matching_task_id);
                         queryClient.invalidateQueries({ queryKey: ['pipeline', 'active'] });
                         return;
@@ -316,7 +352,7 @@ export const usePipeline = () => {
             await runPipelineMutation.mutateAsync();
         } catch (error) {
             if (scope.aborted) return;
-            const msg = error instanceof Error ? error.message : 'Unknown error';
+            const msg = requestErrorMessage(error, 'Unknown error');
             onError?.(`Failed to start matching: ${msg}`);
         } finally {
             setIsRunningPreflight(false);
@@ -340,7 +376,8 @@ export const usePipeline = () => {
         isUploading,
         isPreparingResume: isRunningPreflight || pendingResumeTaskId !== null,
         resumeProcessingStep: resumeProcessingStatus?.step ?? null,
-        resumeProcessingStatus,
+        resumeProcessingStatus: resumeProcessingStatus ?? resumeFailure,
+        resumeProgressError,
         retrySSE,
     };
 };

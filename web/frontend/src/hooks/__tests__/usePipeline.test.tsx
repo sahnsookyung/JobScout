@@ -421,6 +421,32 @@ describe('usePipeline', () => {
     });
 
     describe('uploadResume', () => {
+        it('keeps the terminal resume failure visible after polling stops', async () => {
+            vi.mocked(pipelineApi.preflightResume).mockResolvedValueOnce({
+                data: { status: 'processing_existing', task_id: 'resume-failed' },
+            } as never);
+            vi.mocked(pipelineApi.getResumeStatus).mockResolvedValueOnce({
+                data: { task_id: 'resume-failed', status: 'failed', failure: { user_message: 'Provider unavailable.' } },
+            } as never);
+            const { result } = renderHook(() => usePipeline(), { wrapper: createWrapper() });
+            await act(async () => { await result.current.uploadResume(new File(['data'], 'resume.pdf')); });
+            await waitFor(() => expect(result.current.isPreparingResume).toBe(false));
+            expect(result.current.resumeProcessingStatus?.failure?.user_message).toBe('Provider unavailable.');
+        });
+
+        it('stops polling on a rate limit and does not invent a failed upload', async () => {
+            vi.mocked(pipelineApi.preflightResume).mockResolvedValueOnce({
+                data: { status: 'processing_existing', task_id: 'resume-limited' },
+            } as never);
+            vi.mocked(pipelineApi.getResumeStatus).mockRejectedValueOnce(
+                Object.assign(new Error('Progress delayed.'), { status: 429, retry_after_seconds: 30 }),
+            );
+            const { result } = renderHook(() => usePipeline(), { wrapper: createWrapper() });
+            await act(async () => { await result.current.uploadResume(new File(['data'], 'resume.pdf')); });
+            await waitFor(() => expect(result.current.isPreparingResume).toBe(false));
+            expect(result.current.resumeProcessingStatus).toBeNull();
+            expect(result.current.resumeProgressError).toBe('Progress delayed. Try again in 30s.');
+        });
         it('calls API with file when hash not on backend', async () => {
             const mockFile = new File(['test'], 'resume.pdf', { type: 'application/pdf' });
             vi.mocked(pipelineApi.preflightResume).mockResolvedValue({

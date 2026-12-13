@@ -28,6 +28,7 @@ import { toast } from 'sonner';
 
 import { useAuth } from '@/features/auth/useAuth';
 import { pipelineApi } from '@/services/pipelineApi';
+import { requestErrorMessage } from '@/utils/requestFeedback';
 import type {
     AtsSourceCreateRequest,
     AtsSourceDiscoveryCandidate,
@@ -36,6 +37,8 @@ import type {
     CloudIntegration,
     FetchSource,
     IntegrationUpdateRequest,
+    SourceFetchResponse,
+    SyncRunResponse,
 } from '@/types/api';
 
 const OPERATIONAL_OPTION_KEYS = new Set([
@@ -128,6 +131,7 @@ function externalSeedLabel(source: FetchSource): string {
     if (source.fetch_mode !== 'seed_website' || !source.external_fetch_status) return '';
     if (source.external_fetch_status.disabled_reason === 'disabled_by_deployment_policy') return '';
     if (source.external_fetch_status.status === 'ok') return 'Worker updated';
+    if (source.external_fetch_status.status === 'partial') return 'Partial fetch';
     if (source.external_fetch_status.status === 'rate_limited') return 'Worker cooling down';
     if (source.external_fetch_status.status === 'configured') return 'Worker ready';
     if (source.external_fetch_status.status === 'degraded') return 'Worker degraded';
@@ -168,7 +172,7 @@ function healthTone(source: FetchSource): string {
 function externalSeedTone(source: FetchSource): string {
     const status = source.external_fetch_status?.status;
     if (status === 'configured' || status === 'ok') return 'border-success/40 bg-success-soft text-ink';
-    if (status === 'degraded' || status === 'rate_limited') return 'border-warn/40 bg-warn-soft text-ink';
+    if (status === 'degraded' || status === 'rate_limited' || status === 'partial') return 'border-warn/40 bg-warn-soft text-ink';
     return 'border-rule bg-surface-sunk text-ink-soft';
 }
 
@@ -326,7 +330,8 @@ function sourceNeedsAttention(source: FetchSource): boolean {
     }
     if (source.fetch_mode === 'seed_website') {
         const status = source.external_fetch_status?.status;
-        return status === 'degraded' || status === 'rate_limited' || status === 'error';
+        return Boolean(source.external_fetch_status?.failure_class)
+            || ['degraded', 'rate_limited', 'error', 'failed', 'partial'].includes(status ?? '');
     }
     return false;
 }
@@ -378,6 +383,7 @@ function sourceOutcomeLabel(source: FetchSource): string {
         return 'Awaiting sync';
     }
     if (source.fetch_mode === 'seed_website') {
+        if (sourceNeedsAttention(source)) return 'Check the last fetch';
         const remaining = source.external_fetch_status?.budget_remaining;
         return remaining === null || remaining === undefined
             ? 'Ready to fetch'
@@ -585,13 +591,64 @@ function apiErrorMessage(error: unknown): string {
     const data = (error as {
         response?: {
             data?: {
+                code?: string;
                 error?: string;
                 message?: string;
                 warnings?: string[];
             };
         };
-    }).response?.data;
-    return data?.warnings?.[0] || data?.error || data?.message || (error instanceof Error ? error.message : 'Unknown error');
+    })?.response?.data;
+    if (apiErrorStatus(error) === 403) {
+        const code = (error as { code?: string }).code ?? data?.code;
+        if (code !== 'external_seed_disabled_by_deployment_policy'
+            && code !== 'external_seed_disabled' && code !== 'external_seed_source_not_allowed') {
+            return 'You do not have access to this source. Check your workspace permissions.';
+        }
+    }
+    return requestErrorMessage(error, data?.warnings?.[0] || data?.error || data?.message || 'Source unavailable.');
+}
+
+function reportFetch(result: SourceFetchResponse): void {
+    const count = `${result.imported_count} jobs imported from ${toTitleCase(result.source)}`;
+    const warnings = result.warnings?.filter(Boolean) ?? [];
+    const detail = requestErrorMessage(result, result.failure_class?.replace(/_/g, ' ') || 'Check the source status.');
+    if (!result.success && !result.imported_count) {
+        toast.error(`Source fetch failed: ${detail}`);
+    } else if (!result.success || result.failure_class || result.status === 'partial' || warnings.length > 0) {
+        const reasons = [...new Set([result.message, ...warnings].filter(Boolean))];
+        toast(`Partial fetch. ${count}. ${reasons.length ? reasons.join(' ') : detail}`);
+    } else if (!['ok', 'success', 'completed'].includes(result.status)) {
+        toast.error(`Source fetch ${result.status.replace(/_/g, ' ')}. ${detail}`);
+    } else if (!result.imported_count) {
+        toast(result.fetched_count
+            ? `${result.fetched_count} jobs found. No new jobs were imported.`
+            : 'The source returned no jobs. Check your filters or try a different source.');
+    } else {
+        toast.success(count);
+    }
+}
+
+function reportSync(result: SyncRunResponse | NonNullable<CloudIntegration['initial_sync']>, initial = false): void {
+    const warnings = 'warnings' in result ? result.warnings : undefined;
+    const count = `${result.jobs_imported} jobs imported from ${toTitleCase(result.provider)}`;
+    if (result.status === 'completed' && !result.error_summary && !warnings?.length) {
+        if (result.jobs_imported > 0) toast.success(count);
+        else toast(`${result.jobs_seen} jobs seen. No new jobs were imported.`);
+        return;
+    }
+    const outcome = `${initial ? 'Initial sync' : 'ATS sync'} ${result.status.replace(/_/g, ' ')}`;
+    const detail = requestErrorMessage(result, result.error_summary || warnings?.join(' ') || 'Check the source status.');
+    const message = `${outcome}: ${detail}${result.jobs_imported ? ` ${count}.` : ''}`;
+    if (!initial && result.status === 'failed') toast.error(message);
+    else toast(message);
+}
+
+function optionalCloudList<T>(response: { status: number; data: T[] }): T[] {
+    if (response.status === 404) return [];
+    if (response.status !== 200 || !Array.isArray(response.data)) {
+        throw Object.assign(new Error('Could not load the source list.'), { status: response.status });
+    }
+    return response.data;
 }
 
 function apiErrorStatus(error: unknown): number | null {
@@ -609,8 +666,7 @@ function apiErrorStatus(error: unknown): number | null {
 }
 
 function isAuthError(error: unknown): boolean {
-    const status = apiErrorStatus(error);
-    return status === 401 || status === 403;
+    return apiErrorStatus(error) === 401;
 }
 
 function hostedAuthRequiredForSources(): boolean {
@@ -696,6 +752,15 @@ function SourceCard({
     const statusText = atsStatus(source);
     const intervalMinutes = atsInterval(source);
     const canFetch = canFetchExternalSeed(source);
+    const eligibleAt = Date.parse(source.external_fetch_status?.next_eligible_at ?? '');
+    const [checkedAt, setCheckedAt] = useState(Date.now);
+    const coolingDown = canFetch && eligibleAt > checkedAt;
+    useEffect(() => {
+        if (!coolingDown) return;
+        const delay = Math.min(Math.max(eligibleAt - Date.now(), 0), 2_147_483_647);
+        const timer = setTimeout(() => setCheckedAt(Date.now()), delay);
+        return () => clearTimeout(timer);
+    }, [coolingDown, eligibleAt, checkedAt]);
     const managedId = managedSourceId(source);
     const isUserManagedSource = Boolean(userSourceId(source));
     const isDisabled = statusText === 'disabled';
@@ -710,7 +775,9 @@ function SourceCard({
     const deploymentDisabledText = source.disabled_reason === 'disabled_by_deployment_policy'
         ? 'Disabled by deployment policy'
         : null;
-    const lastError = textOption(source, 'last_error');
+    const lastError = textOption(source, 'last_error')
+        ?? source.external_fetch_status?.reason
+        ?? source.external_fetch_status?.failure_class?.replace(/_/g, ' ');
     const lastValidated = textOption(source, 'last_validated_at');
     const statusReason = textOption(source, 'status_reason');
     const boardReference = sourceBoardReference(source);
@@ -855,12 +922,17 @@ function SourceCard({
             </details>
 
             {canFetch ? (
-                <div className="mt-3 flex justify-end">
+                <div className="mt-3 flex items-center justify-end gap-2">
+                    {coolingDown && (
+                        <span className="text-[12px] text-ink-muted">
+                            Next fetch available {new Date(eligibleAt).toLocaleString()}
+                        </span>
+                    )}
                     <SourceIconButton
                         type="button"
                         label={isFetchingSource ? 'Fetching source' : 'Fetch now'}
                         onClick={() => onFetchSource(source.site_type)}
-                        disabled={isFetchingSource}
+                        disabled={isFetchingSource || coolingDown}
                         tone="accent"
                     >
                         <RefreshCw
@@ -1283,7 +1355,7 @@ function SourceLoadErrorBanner({
     onRetry,
 }: Readonly<{
     messages: string[];
-    onRetry: () => void;
+    onRetry?: () => void;
 }>) {
     return (
         <div role="alert" className="mb-4 border border-warn/40 bg-warn-soft px-4 py-3 text-[12px] text-ink">
@@ -1299,14 +1371,14 @@ function SourceLoadErrorBanner({
                         </ul>
                     </div>
                 </div>
-                <button
+                {onRetry && <button
                     type="button"
                     onClick={onRetry}
                     className="inline-flex h-8 items-center justify-center gap-1.5 border border-rule bg-surface px-2.5 text-[12px] font-medium text-ink-soft transition-colors hover:border-accent hover:text-accent"
                 >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                     Retry
-                </button>
+                </button>}
             </div>
         </div>
     );
@@ -1789,8 +1861,12 @@ export function FetchSourcesPanel() {
             const response = await pipelineApi.getSources({
                 includeStatus: true,
             });
+            if (!response.data?.success || !Array.isArray(response.data.sources)) {
+                throw new Error(requestErrorMessage(response.data, 'The source catalog is unavailable.'));
+            }
             return response.data;
         },
+        retry: false,
         staleTime: 5 * 60 * 1000,
         enabled: canLoadProtectedSources,
     });
@@ -1800,11 +1876,12 @@ export function FetchSourcesPanel() {
             return response.data;
         },
         onSuccess: (result) => {
-            toast.success(`${result.imported_count} jobs imported from ${toTitleCase(result.source)}`);
+            reportFetch(result);
             void queryClient.invalidateQueries({ queryKey: ['pipeline', 'sources'] });
         },
         onError: (error) => {
             toast.error(`Source fetch failed: ${apiErrorMessage(error)}`);
+            void queryClient.invalidateQueries({ queryKey: ['pipeline', 'sources'] });
         },
     });
     const {
@@ -1817,8 +1894,9 @@ export function FetchSourcesPanel() {
         queryKey: ['cloud', 'integrations', 'source-panel'],
         queryFn: async () => {
             const response = await pipelineApi.getCloudIntegrations();
-            return response.status === 200 && Array.isArray(response.data) ? response.data : [];
+            return optionalCloudList(response);
         },
+        retry: false,
         staleTime: 5 * 60 * 1000,
         enabled: canLoadProtectedSources,
     });
@@ -1832,8 +1910,9 @@ export function FetchSourcesPanel() {
         queryKey: ['cloud', 'integrations', 'user-sources'],
         queryFn: async () => {
             const response = await pipelineApi.getUserAtsSources();
-            return response.status === 200 && Array.isArray(response.data) ? response.data : [];
+            return optionalCloudList(response);
         },
+        retry: false,
         staleTime: 60 * 1000,
         enabled: canLoadProtectedSources,
     });
@@ -1846,8 +1925,9 @@ export function FetchSourcesPanel() {
         queryKey: ['cloud', 'integrations', 'user-sources-history'],
         queryFn: async () => {
             const response = await pipelineApi.getUserAtsSourceHistory();
-            return response.status === 200 && Array.isArray(response.data) ? response.data : [];
+            return optionalCloudList(response);
         },
+        retry: false,
         staleTime: 60 * 1000,
         enabled: canLoadProtectedSources,
     });
@@ -1868,7 +1948,8 @@ export function FetchSourcesPanel() {
                 toast.success(`${candidates.length} ATS board${candidates.length === 1 ? '' : 's'} found`);
             }
         },
-        onError: (error) => {
+        onError: (error, variables) => {
+            if (sourcePayloadKey(variables) !== latestDiscoveryKeyRef.current) return;
             const message = apiErrorMessage(error);
             setDiscoveryError(message);
             setHasCheckedDiscovery(true);
@@ -1882,11 +1963,7 @@ export function FetchSourcesPanel() {
         },
         onSuccess: (source) => {
             toast.success(`${source.display_name} added`);
-            if (source.initial_sync?.status === 'completed') {
-                toast.success(`${source.initial_sync.jobs_imported} jobs imported from ${toTitleCase(source.initial_sync.provider)}`);
-            } else if (source.initial_sync?.error_summary) {
-                toast(`Initial sync ${source.initial_sync.status}: ${source.initial_sync.error_summary}`);
-            }
+            if (source.initial_sync) reportSync(source.initial_sync, true);
             setIsAddingSource(false);
             setNewSourceName('');
             setNewSourceUrl('');
@@ -1982,7 +2059,7 @@ export function FetchSourcesPanel() {
             return response.data;
         },
         onSuccess: (result) => {
-            toast.success(`${result.jobs_imported} jobs imported from ${toTitleCase(result.provider)}`);
+            reportSync(result);
             void queryClient.invalidateQueries({ queryKey: ['cloud', 'integrations', 'source-panel'] });
             void queryClient.invalidateQueries({ queryKey: ['cloud', 'integrations', 'user-sources'] });
             void queryClient.invalidateQueries({ queryKey: ['cloud', 'integrations', 'user-sources-history'] });
@@ -1997,7 +2074,7 @@ export function FetchSourcesPanel() {
             return response.data;
         },
         onSuccess: (result) => {
-            toast.success(`${result.jobs_imported} jobs imported from ${toTitleCase(result.provider)}`);
+            reportSync(result);
             void queryClient.invalidateQueries({ queryKey: ['cloud', 'integrations', 'source-panel'] });
         },
         onError: (error) => {
@@ -2309,11 +2386,18 @@ export function FetchSourcesPanel() {
         historyError,
     });
 
+    const failedLoads = [
+        { error: sourcesError, retry: refetchSources },
+        { error: cloudError, retry: refetchCloudIntegrations },
+        { error: userSourcesError, retry: refetchUserSources },
+        { error: historyError, retry: refetchSourceHistory },
+    ].filter(({ error }) => error && ![401, 403].includes(apiErrorStatus(error) ?? 0)
+        && (error as { retryable?: boolean }).retryable !== false);
+    const incomplete = isSourcesError || isCloudError || isUserSourcesError || !canLoadProtectedSources;
+    if (data?.warnings?.length) sourceLoadErrors.push(...data.warnings);
     function retrySourceLoads() {
-        void refetchSources();
-        void refetchCloudIntegrations();
-        void refetchUserSources();
-        void refetchSourceHistory();
+        if (!canLoadProtectedSources) return;
+        for (const load of failedLoads) void load.retry({ cancelRefetch: false });
     }
 
     let syncingManagedSourceId: string | null = null;
@@ -2355,7 +2439,7 @@ export function FetchSourcesPanel() {
             />
 
             {sourceLoadErrors.length > 0 ? (
-                <SourceLoadErrorBanner messages={sourceLoadErrors} onRetry={retrySourceLoads} />
+                <SourceLoadErrorBanner messages={sourceLoadErrors} onRetry={failedLoads.length ? retrySourceLoads : undefined} />
             ) : null}
 
             {isAddingSource ? (
@@ -2379,7 +2463,7 @@ export function FetchSourcesPanel() {
                 />
             ) : null}
 
-            {showHistory ? (
+            {showHistory && !isHistoryError ? (
                 <SourceActivityPanel
                     sourceActivityFilter={sourceActivityFilter}
                     sourceActivityCounts={sourceActivityCounts}
@@ -2392,7 +2476,7 @@ export function FetchSourcesPanel() {
                 />
             ) : null}
 
-            <SourcesContent
+            {(!incomplete || sources.length > 0) && <SourcesContent
                 isLoading={isLoading || isLoadingCloud || isLoadingUserSources}
                 sources={sources}
                 emptyMessage={emptyMessage}
@@ -2421,7 +2505,7 @@ export function FetchSourcesPanel() {
                 onEditSourceProviderChange={setEditSourceProvider}
                 onEditSourceIdentifierChange={setEditSourceIdentifier}
                 onEditSyncIntervalChange={setEditSyncInterval}
-            />
+            />}
 
             {sourcePendingDelete ? (
                 <SourceDeleteDialog

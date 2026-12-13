@@ -10,6 +10,7 @@ import { usePolicy } from '@/hooks/usePolicy';
 import { matchesApi } from '@/services/matchesApi';
 import type { MatchLlmEvaluation, MatchLlmEvaluationListResponse } from '@/types/api';
 import { formatScore } from '@/utils/formatters';
+import { requestErrorMessage } from '@/utils/requestFeedback';
 
 type Props = Readonly<{
     matchId: string;
@@ -48,14 +49,6 @@ function isEvaluationInFlight(status?: string | null): boolean {
     return status === 'pending' || status === 'running';
 }
 
-function formatDuration(seconds?: number | null): string {
-    if (seconds == null) return '';
-    if (seconds < 60) return `${Math.max(Math.round(seconds), 0)}s`;
-    const minutes = Math.floor(seconds / 60);
-    const remainder = Math.round(seconds % 60);
-    return remainder ? `${minutes}m ${remainder}s` : `${minutes}m`;
-}
-
 function queuedReasonLabel(reason?: string | null): string {
     if (reason === 'auto_top_n') return 'Queued by auto top-N';
     if (reason === 'retry_now') return 'Retry queued';
@@ -75,19 +68,45 @@ function progressMessage(evaluation?: MatchLlmEvaluation | null, status?: string
     return '';
 }
 
-function retryGuidance(evaluation: MatchLlmEvaluation): string {
-    if (evaluation.next_retry_at) {
-        return `An automatic retry is scheduled for ${new Date(evaluation.next_retry_at).toLocaleString()}. You can use Retry to queue it now.`;
-    }
-    if (evaluation.retry_after_seconds != null) {
-        return `An automatic retry is expected in about ${formatDuration(evaluation.retry_after_seconds)}. You can use Retry to queue it now.`;
-    }
-    return 'Use Retry to queue another attempt.';
+function retryDeadline(evaluation: MatchLlmEvaluation | null | undefined, receivedAt: number): number {
+    if (evaluation?.status !== 'failed' || !evaluation.retryable) return 0;
+    const deadline = Date.parse(evaluation.next_retry_at ?? '');
+    if (Number.isFinite(deadline)) return deadline;
+    // Anchor a relative wait to the response, so rendering again cannot restart it.
+    const seconds = evaluation.retry_after_seconds ?? 0;
+    return Number.isFinite(seconds) && seconds > 0 ? receivedAt + Math.ceil(seconds * 1000) : 0;
 }
 
-function failureMessage(evaluation?: MatchLlmEvaluation | null): string {
+function retryGuidance(evaluation: MatchLlmEvaluation, deadline: number): string {
+    const queued = evaluation.queue_state === 'scheduled' || evaluation.queue_state === 'deferred';
+    if (deadline > Date.now()) {
+        const time = new Date(deadline).toLocaleString();
+        return queued
+            ? `An automatic retry is queued for no earlier than ${time}.`
+            : `Wait until ${time} before retrying.`;
+    }
+    return queued ? 'An automatic retry is queued.' : 'Use Retry to queue another attempt.';
+}
+
+function failureMessage(evaluation?: MatchLlmEvaluation | null, deadline = retryDeadline(evaluation, Date.now())): string {
     if (evaluation?.status !== 'failed') return '';
-    const recovery = evaluation.retryable ? retryGuidance(evaluation) : '';
+    if (evaluation.stale_status === 'stale' || evaluation.freshness?.status === 'stale') {
+        return 'This failed review used older input. Regenerate the review with the current job and resume.';
+    }
+    if (evaluation.error_code === 'llm_judge_invalid_credentials') {
+        return 'The model provider rejected its credentials. Ask an administrator to check the API key.';
+    }
+    if (evaluation.error_code === 'llm_judge_endpoint_not_found') {
+        return 'The provider endpoint was not found. Ask an administrator to check the API URL.';
+    }
+    if (evaluation.error_code === 'llm_judge_unsupported_model') {
+        return 'The configured model is unavailable. Ask an administrator to select a supported model.';
+    }
+    const recovery = evaluation.retryable ? retryGuidance(evaluation, deadline) : '';
+    if (evaluation.message) return [evaluation.message, recovery].filter(Boolean).join(' ');
+    if (evaluation.error_code === 'llm_judge_provider_quota') {
+        return `The model provider has reached its quota. ${recovery || 'Ask an administrator to check the available quota.'}`;
+    }
     if (evaluation.error_code === 'llm_judge_input_too_large') {
         return recovery
             ? `This review exceeded one provider’s input limit. ${recovery}`
@@ -102,13 +121,14 @@ function failureMessage(evaluation?: MatchLlmEvaluation | null): string {
         evaluation.error_code === 'llm_judge_provider_timeout'
         || evaluation.error_code === 'llm_judge_provider_connection_error'
         || evaluation.error_code === 'llm_judge_provider_unavailable'
+        || evaluation.error_code === 'llm_judge_circuit_open'
     ) {
         return recovery
             ? `The LLM providers were temporarily unavailable. ${recovery}`
             : 'The LLM providers were temporarily unavailable. Regenerate this review to try again.';
     }
     if (recovery) return `The LLM review failed temporarily. ${recovery}`;
-    return evaluation.provider_status_message || 'The LLM review failed. Regenerate it to try again.';
+    return 'The LLM review failed. Check the model settings before regenerating it.';
 }
 
 function cleanLabel(value?: string | null): string {
@@ -287,14 +307,19 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
     const { policy } = usePolicy();
     const queryKey = ['match-llm-evaluations', matchId] as const;
 
-    const { data, isLoading, refetch } = useQuery({
+    const { data, dataUpdatedAt, isLoading, isFetching, error, refetch } = useQuery({
         queryKey,
         queryFn: async () => {
             const response = await matchesApi.getLlmEvaluations(matchId);
+            if (response.data?.success === false || !Array.isArray(response.data?.evaluations)) {
+                throw new Error('The evaluation status could not be loaded. Refresh to check again.');
+            }
             return response.data;
         },
         enabled: Boolean(matchId),
+        retry: false,
         refetchInterval: (query) => {
+            if (query.state.status === 'error') return false;
             const latest = latestEvaluation(query.state.data as MatchLlmEvaluationListResponse | undefined);
             return isEvaluationInFlight(latest?.status ?? markerStatus) ? 2500 : false;
         },
@@ -302,11 +327,32 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
         staleTime: 30000,
     });
 
-    const evaluation = latestEvaluation(data);
-    const activeStatus = evaluation?.status ?? markerStatus ?? null;
+    const evaluation = error ? null : latestEvaluation(data);
+    const activeStatus = error ? 'Status unavailable' : evaluation?.status ?? markerStatus ?? null;
     const evaluationInFlight = isEvaluationInFlight(activeStatus);
     const currentProgressMessage = progressMessage(evaluation, activeStatus);
-    const currentFailureMessage = failureMessage(evaluation);
+    const [providerCooldown, setProviderCooldown] = React.useState<{ matchId: string; until: number } | null>(null);
+    const deadline = Math.max(
+        retryDeadline(evaluation, dataUpdatedAt),
+        providerCooldown?.matchId === matchId ? providerCooldown.until : 0,
+    );
+    const [clock, setClock] = React.useState(Date.now);
+    const coolingDown = deadline > Math.max(clock, dataUpdatedAt);
+    React.useEffect(() => {
+        if (!coolingDown) return;
+        const delay = Math.min(Math.max(deadline - Date.now(), 0), 2_147_483_647);
+        const timer = setTimeout(() => setClock(Date.now()), delay);
+        return () => clearTimeout(timer);
+    }, [deadline, clock, coolingDown]);
+    const currentFailureMessage = failureMessage(evaluation, deadline);
+
+    // A concurrent attempt can start a cooldown after the status request completed.
+    const recordCooldown = (error: Error) => {
+        const { code, retry_after_seconds: seconds } = error as { code?: string; retry_after_seconds?: number };
+        if (code === 'llm.provider_cooldown' && seconds && Number.isFinite(seconds) && seconds > 0) {
+            setProviderCooldown({ matchId, until: Date.now() + Math.ceil(seconds * 1000) });
+        }
+    };
 
     const invalidate = () => {
         queryClient.invalidateQueries({ queryKey });
@@ -317,6 +363,11 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
     const generateMutation = usePrivateMutation({
         mutationFn: (force: boolean) => matchesApi.generateLlmEvaluation(matchId, force),
         onSuccess: (response) => {
+            if (!response.data.success || response.data.evaluation?.status === 'failed') {
+                toast.error(failureMessage(response.data.evaluation) || requestErrorMessage(response.data, 'Could not generate LLM evaluation.'));
+                invalidate();
+                return;
+            }
             queryClient.setQueryData<MatchLlmEvaluationListResponse>(queryKey, (old) => {
                 const nextEvaluation = response.data.evaluation;
                 if (!nextEvaluation) return old;
@@ -337,8 +388,9 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
                         : 'LLM evaluation ready',
             );
         },
-        onError: (error: any) => {
-            toast.error(error?.message ?? 'Could not generate LLM evaluation.');
+        onError: (error) => {
+            recordCooldown(error);
+            toast.error(requestErrorMessage(error, 'Could not generate LLM evaluation.'));
         },
     });
 
@@ -358,7 +410,7 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
             if (context?.previous) {
                 queryClient.setQueryData(queryKey, context.previous);
             }
-            toast.error(error?.message ?? 'Could not delete LLM evaluation.');
+            toast.error(requestErrorMessage(error, 'Could not delete LLM evaluation.'));
         },
         onSuccess: () => {
             invalidate();
@@ -369,6 +421,11 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
     const retryMutation = usePrivateMutation({
         mutationFn: (evaluationId: string) => matchesApi.retryLlmEvaluation(matchId, evaluationId),
         onSuccess: (response) => {
+            if (!response.data.success || response.data.evaluation?.status === 'failed') {
+                toast.error(failureMessage(response.data.evaluation) || requestErrorMessage(response.data, 'Could not retry LLM evaluation.'));
+                invalidate();
+                return;
+            }
             queryClient.setQueryData<MatchLlmEvaluationListResponse>(queryKey, (old) => {
                 const nextEvaluation = response.data.evaluation;
                 if (!nextEvaluation) return old;
@@ -381,27 +438,31 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
             invalidate();
             toast.success('Queued LLM evaluation retry');
         },
-        onError: (error: any) => {
-            toast.error(error?.message ?? 'Could not retry LLM evaluation.');
+        onError: (error) => {
+            recordCooldown(error);
+            toast.error(requestErrorMessage(error, 'Could not retry LLM evaluation.'));
         },
     });
 
-    const previousStatusRef = React.useRef<string | null>(null);
+    const previousStatusRef = React.useRef({ matchId, status: null as string | null });
     React.useEffect(() => {
-        const previousStatus = previousStatusRef.current;
+        const previousStatus = previousStatusRef.current.matchId === matchId ? previousStatusRef.current.status : null;
         if (activeStatus === 'succeeded' && isEvaluationInFlight(previousStatus)) {
             invalidate();
             toast.success('LLM evaluation ready');
         } else if (activeStatus === 'failed' && isEvaluationInFlight(previousStatus)) {
             invalidate();
-            toast.error('LLM evaluation failed.');
+            toast.error(currentFailureMessage || 'LLM evaluation failed.');
         }
-        previousStatusRef.current = activeStatus;
-    }, [activeStatus]);
+        previousStatusRef.current = { matchId, status: activeStatus };
+    }, [activeStatus, matchId]);
 
-    const isBusy = generateMutation.isPending || retryMutation.isPending || deleteMutation.isPending || evaluationInFlight;
+    const isBusy = generateMutation.isPending || retryMutation.isPending || deleteMutation.isPending
+        || evaluationInFlight || Boolean(error) || isLoading;
     const hasEvaluation = Boolean(evaluation);
-    const canRetry = Boolean(evaluation && evaluation.status === 'failed' && evaluation.retryable);
+    const canRetry = Boolean(evaluation && evaluation.status === 'failed' && evaluation.retryable
+        && evaluation.stale_status !== 'stale' && evaluation.freshness?.status !== 'stale'
+        && (!evaluation.match_id || evaluation.match_id === matchId));
     const score = typeof evaluation?.llm_score === 'number' ? formatScore(evaluation.llm_score) : null;
     const analysis = evaluation?.analysis ?? {};
     const references = evidenceReferences(analysis);
@@ -446,6 +507,7 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
                     <LlmActionButton
                         variant="ghost"
                         onClick={() => refetch()}
+                        disabled={isFetching || (error as { retryable?: boolean } | null)?.retryable === false}
                         label="Refresh LLM evaluation"
                         tooltip="Refresh the latest LLM evaluation status"
                     >
@@ -456,7 +518,7 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
                         onClick={() => generateMutation.mutate(false)}
                         label="Generate LLM evaluation"
                         tooltip={currentProgressMessage || unavailableMessage || 'Generate a second-pass relevance review'}
-                        disabled={isBusy || !judgeAvailable}
+                        disabled={isBusy || coolingDown || !judgeAvailable}
                     >
                         <Sparkles className="h-4 w-4" aria-hidden="true" />
                     </LlmActionButton>
@@ -465,16 +527,16 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
                         onClick={() => generateMutation.mutate(true)}
                         label="Regenerate LLM evaluation"
                         tooltip={currentProgressMessage || unavailableMessage || 'Regenerate and replace the cached review'}
-                        disabled={isBusy || !hasEvaluation || !judgeAvailable}
+                        disabled={isBusy || coolingDown || !hasEvaluation || !judgeAvailable}
                     >
                         <RotateCcw className="h-4 w-4" aria-hidden="true" />
                     </LlmActionButton>
                     <LlmActionButton
                         active={retryMutation.isPending}
-                        onClick={() => evaluation && retryMutation.mutate(evaluation.id)}
+                        onClick={() => evaluation && canRetry && deadline <= Date.now() && retryMutation.mutate(evaluation.id)}
                         label="Retry LLM evaluation"
                         tooltip={currentProgressMessage || 'Retry this failed LLM review'}
-                        disabled={isBusy || !canRetry || !judgeAvailable}
+                        disabled={isBusy || isFetching || coolingDown || !canRetry || !judgeAvailable}
                     >
                         <RefreshCw className="h-4 w-4" aria-hidden="true" />
                     </LlmActionButton>
@@ -539,7 +601,11 @@ export const LlmEvaluationPanel: React.FC<Props> = ({ matchId, markerStatus }) =
                 </p>
             )}
 
-            {isLoading && !evaluation ? (
+            {error ? (
+                <p className="mt-4 border-l-2 border-warn/60 pl-3 text-[13px] text-ink-soft" role="alert">
+                    {requestErrorMessage(error, 'Could not load the LLM review. Refresh to check again.')}
+                </p>
+            ) : isLoading && !evaluation ? (
                 <p className="mt-4 text-[13px] text-ink-muted">Loading evaluation status.</p>
             ) : evaluation?.summary ? (
                 <p className="mt-4 text-[14px] leading-relaxed text-ink-soft">{evaluation.summary}</p>

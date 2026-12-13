@@ -1123,7 +1123,7 @@ describe('MatchDetailsModal', () => {
                         prompt_version: 'match-judge-v1',
                         schema_version: '1',
                         retryable: true,
-                        retry_after_seconds: 60,
+                        retry_after_seconds: 0,
                     },
                 ],
             },
@@ -1133,7 +1133,7 @@ describe('MatchDetailsModal', () => {
         render(<MatchDetailsModal matchId="match-1" onClose={vi.fn()} />, { wrapper: makeQueryWrapper() });
 
         expect(
-            await screen.findByText(/LLM review failed temporarily.*automatic retry is expected in about 1m/i),
+            await screen.findByText(/LLM review failed temporarily.*Use Retry to queue another attempt/i),
         ).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: /retry llm evaluation/i }));
 

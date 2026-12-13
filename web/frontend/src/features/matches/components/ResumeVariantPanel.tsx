@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/Button';
 import { toast } from '@/components/ui/Toast';
 import { resumeVariantsApi, type ResumeVariantDownload } from '@/services/resumeVariantsApi';
 import type { ResumeVariant, ResumeVariantDownloadFormat } from '@/types/api';
+import { requestErrorMessage } from '@/utils/requestFeedback';
 
 type ResumeVariantPanelProps = Readonly<{
     matchId: string;
@@ -18,7 +19,7 @@ const DOWNLOAD_LABELS: Record<ResumeVariantDownloadFormat, string> = {
 };
 
 function apiErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : 'Resume draft request failed.';
+    return requestErrorMessage(error, 'Resume draft request failed.');
 }
 
 function evidenceLabel(variant: ResumeVariant): string {
