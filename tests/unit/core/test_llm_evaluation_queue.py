@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from rq.job import Job
@@ -9,6 +9,11 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm.attributes import set_committed_value
 
 from core import llm_evaluation_queue
+from core.public_concurrency import (
+    PublicTaskAlreadyRunning,
+    PublicTaskCapacityExceeded,
+    PublicTaskConcurrencyUnavailable,
+)
 from database.models import LLM_EVALUATION_FAILED, SYSTEM_OWNER_ID, LlmMatchEvaluation
 
 
@@ -549,7 +554,7 @@ def test_queue_uses_configured_redis_url():
 
 
 def test_enqueue_llm_evaluation_normalizes_inputs():
-    queue = Mock()
+    queue = MagicMock()
 
     with patch("core.llm_evaluation_queue._queue", return_value=queue), patch(
         "core.llm_evaluation_queue._enqueue_unique",
@@ -568,6 +573,7 @@ def test_enqueue_llm_evaluation_normalizes_inputs():
         {},
         owner_id=None,
         tenant_id=None,
+        skip_existing=False,
     )
 
 
@@ -838,6 +844,28 @@ def test_enqueue_stale_or_retryable_evaluations_enqueues_each_row(caplog):
     assert "Enqueued 2 stale or retryable LLM evaluations" in caplog.text
 
 
+def test_recovery_skips_busy_accounts_and_counts_only_new_work() -> None:
+    db = Mock()
+    rows = [
+        SimpleNamespace(id=str(i), owner_id=f"owner-{i}", tenant_id=f"workspace-{i}")
+        for i in range(4)
+    ]
+    db.execute.return_value.scalars.return_value.all.return_value = rows
+    with (
+        patch.object(llm_evaluation_queue, "SessionLocal", return_value=db),
+        patch.object(llm_evaluation_queue, "enqueue_llm_evaluation") as enqueue,
+    ):
+        enqueue.side_effect = [PublicTaskAlreadyRunning(), PublicTaskCapacityExceeded(), None, "queued"]
+        assert llm_evaluation_queue.enqueue_stale_or_retryable_evaluations() == 1
+        assert enqueue.call_args.args == ("3",)
+        assert enqueue.call_args.kwargs["owner_id"] == "owner-3"
+        assert enqueue.call_args.kwargs["tenant_id"] == "workspace-3"
+        assert enqueue.call_args.kwargs["skip_existing"] is True
+        enqueue.side_effect = PublicTaskConcurrencyUnavailable()
+        with pytest.raises(PublicTaskConcurrencyUnavailable):
+            llm_evaluation_queue.enqueue_stale_or_retryable_evaluations()
+
+
 def test_enqueue_stale_or_retryable_evaluations_handles_empty_result():
     db = Mock()
     execute_result = Mock()
@@ -904,6 +932,7 @@ def test_enqueue_stale_or_retryable_evaluations_paginates_large_backlog():
 
 def test_schedule_recovery_sweep_reuses_active_job():
     queue = _FakeQueue(existing=_ExistingJob("scheduled"))
+    queue.connection = MagicMock()
 
     result = llm_evaluation_queue.schedule_llm_recovery_sweep(queue=queue, delay_seconds=0)
 

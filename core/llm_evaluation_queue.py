@@ -14,10 +14,12 @@ from rq import Queue, Retry, get_current_job
 from rq.registry import DeferredJobRegistry, FailedJobRegistry, ScheduledJobRegistry, StartedJobRegistry
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import load_only
 
 from core.config_loader import load_config
 from core.llm.nvidia_monitor import monitor_nvidia_catalog
 from core.llm_evaluation import MatchLlmEvaluationService, evaluation_identity_clause
+from core.public_concurrency import PublicTaskAlreadyRunning, PublicTaskCapacityExceeded
 from database.database import SessionLocal, worker_database_context
 from database.models import (
     LLM_EVALUATION_FAILED,
@@ -77,9 +79,12 @@ def _env_int_list(name: str, default: list[int]) -> list[int]:
             return list(default)
     return values or list(default)
 
-def _retry_policy() -> Retry:
+def _retry_policy() -> Retry | None:
+    retries = _env_int("LLM_EVALUATION_RETRY_MAX", 3)
+    if not retries:
+        return None
     return Retry(
-        max=_env_int("LLM_EVALUATION_RETRY_MAX", 3),
+        max=retries,
         interval=_env_int_list(
             "LLM_EVALUATION_RETRY_INTERVALS_SECONDS",
             _DEFAULT_RETRY_INTERVALS_SECONDS,
@@ -153,9 +158,18 @@ def _enqueue_unique(
     *,
     owner_id: Any | None,
     tenant_id: Any | None,
-) -> str:
+    skip_existing: bool = False,
+) -> str | None:
     job_id = _job_id(evaluation_id)
     from core.public_concurrency import acquire_public_task_slot
+
+    existing = queue.fetch_job(job_id)
+    if existing is not None and existing.get_status(refresh=True) in _ACTIVE_RQ_STATUSES:
+        # A sweep must not renew a lease or overwrite a scheduled retry's metadata.
+        if skip_existing:
+            return None
+        _index_user_task(queue, owner_id=owner_id, job_id=job_id)
+        return job_id
 
     concurrency_state = acquire_public_task_slot(
         queue.connection,
@@ -163,13 +177,7 @@ def _enqueue_unique(
         owner_id=owner_id,
     )
     try:
-        existing = queue.fetch_job(job_id)
         if existing is not None:
-            raw_status = existing.get_status(refresh=True)
-            status = getattr(raw_status, "value", raw_status)
-            if status in _ACTIVE_RQ_STATUSES:
-                _index_user_task(queue, owner_id=owner_id, job_id=job_id)
-                return job_id
             existing.delete()
 
         job = queue.enqueue(
@@ -585,16 +593,24 @@ def enqueue_llm_evaluation(
     enqueue_reason: str | None = None,
     owner_id: Any | None = None,
     tenant_id: Any | None = None,
-) -> str:
-    """Enqueue provider execution for a durable evaluation row."""
-    job_id = _enqueue_unique(
-        _queue(),
-        str(evaluation_id),
-        provider_payload,
-        truncation or {},
-        owner_id=owner_id,
-        tenant_id=tenant_id,
-    )
+    queue: Queue | None = None,
+    skip_existing: bool = False,
+) -> str | None:
+    """Return the job ID, or None when a sweep skips an active job."""
+    q = queue or _queue()
+    # A web startup sweep and a worker can discover the same row concurrently.
+    with q.connection.lock(f"jobscout:enqueue:{_job_id(evaluation_id)}", timeout=30, blocking_timeout=5):
+        job_id = _enqueue_unique(
+            q,
+            str(evaluation_id),
+            provider_payload,
+            truncation or {},
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+            skip_existing=skip_existing,
+        )
+    if job_id is None:
+        return None
     _update_evaluation_queue_metadata(
         evaluation_id,
         enqueue_reason=enqueue_reason,
@@ -935,7 +951,9 @@ def enqueue_stale_or_retryable_evaluations(
     enqueue_reason: str = "resume_sweep",
 ) -> int:
     """Paginated sweep for pending, stale-running, and retryable failed evaluations."""
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_after_minutes)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=stale_after_minutes)
+    queue = _queue()
     enqueued = 0
     page_size = max(int(limit), 1)
     page_count = max(int(max_pages), 1)
@@ -947,8 +965,13 @@ def enqueue_stale_or_retryable_evaluations(
         try:
             stmt = (
                 select(LlmMatchEvaluation)
+                .options(load_only(
+                    LlmMatchEvaluation.id, LlmMatchEvaluation.created_at,
+                    LlmMatchEvaluation.owner_id, LlmMatchEvaluation.tenant_id,
+                ))
                 .where(
                     LlmMatchEvaluation.deleted_at.is_(None),
+                    _retry_window_open(now),
                     or_(
                         LlmMatchEvaluation.status == LLM_EVALUATION_PENDING,
                         and_(
@@ -961,7 +984,6 @@ def enqueue_stale_or_retryable_evaluations(
                         and_(
                             LlmMatchEvaluation.status == LLM_EVALUATION_FAILED,
                             LlmMatchEvaluation.retryable.is_(True),
-                            _retry_window_open(datetime.now(timezone.utc)),
                         ),
                     ),
                 )
@@ -985,13 +1007,20 @@ def enqueue_stale_or_retryable_evaluations(
         if not evaluations:
             break
         for evaluation in evaluations:
-            enqueue_llm_evaluation(
-                evaluation.id,
-                enqueue_reason=enqueue_reason,
-                owner_id=evaluation.owner_id,
-                tenant_id=evaluation.tenant_id,
-            )
-            enqueued += 1
+            try:
+                job_id = enqueue_llm_evaluation(
+                    evaluation.id,
+                    enqueue_reason=enqueue_reason,
+                    owner_id=evaluation.owner_id,
+                    tenant_id=evaluation.tenant_id,
+                    queue=queue,
+                    skip_existing=True,
+                )
+            except (PublicTaskAlreadyRunning, PublicTaskCapacityExceeded):
+                # Other owners (including quota-exempt accounts) may still be eligible.
+                continue
+            if job_id is not None:
+                enqueued += 1
         last = evaluations[-1]
         last_created_at = getattr(last, "created_at", None)
         last_id = getattr(last, "id", None)
@@ -1016,31 +1045,36 @@ def schedule_llm_recovery_sweep(
     queue: Queue | None = None,
 ) -> dict[str, Any]:
     """Ensure a periodic recovery sweep exists for durable LLM evaluation rows."""
-    q = queue or _queue()
-    existing = q.fetch_job(LLM_RECOVERY_SWEEP_JOB_ID)
-    if existing is not None:
-        raw_status = existing.get_status(refresh=True)
-        status = getattr(raw_status, "value", raw_status)
-        if status in _ACTIVE_RQ_STATUSES:
-            return {"state": "reused", "job_id": LLM_RECOVERY_SWEEP_JOB_ID}
-        existing.delete()
-    delay = _recovery_sweep_interval_seconds() if delay_seconds is None else max(int(delay_seconds), 0)
-    job = q.enqueue_in(
-        timedelta(seconds=delay),
-        process_llm_recovery_sweep_task,
-        retry=_retry_policy(),
-        job_timeout=LLM_RECOVERY_SWEEP_JOB_TIMEOUT,
-        result_ttl=LLM_EVALUATION_RESULT_TTL_SECONDS,
-        failure_ttl=LLM_EVALUATION_FAILURE_TTL_SECONDS,
-        job_id=LLM_RECOVERY_SWEEP_JOB_ID,
-    )
-    return {"state": "scheduled", "job_id": str(job.id)}
+    current = get_current_job()
+    q = queue or (Queue(current.origin, connection=current.connection) if current else _queue())
+    # RQ marks a job finished only after this function returns. Alternate two
+    # stable IDs so the running sweep cannot be mistaken for its successor.
+    ids = (LLM_RECOVERY_SWEEP_JOB_ID, f"{LLM_RECOVERY_SWEEP_JOB_ID}-next")
+    candidates = [job_id for job_id in ids if current is None or job_id != current.id]
+    with q.connection.lock(f"jobscout:schedule:{ids[0]}", timeout=30, blocking_timeout=5):
+        for job_id in candidates:
+            existing = q.fetch_job(job_id)
+            if existing is not None:
+                if existing.get_status(refresh=True) in _ACTIVE_RQ_STATUSES:
+                    return {"state": "reused", "job_id": job_id}
+                existing.delete()
+        delay = _recovery_sweep_interval_seconds() if delay_seconds is None else max(int(delay_seconds), 0)
+        job = q.enqueue_in(
+            timedelta(seconds=delay),
+            process_llm_recovery_sweep_task,
+            retry=_retry_policy(),
+            job_timeout=LLM_RECOVERY_SWEEP_JOB_TIMEOUT,
+            result_ttl=0,
+            failure_ttl=LLM_EVALUATION_FAILURE_TTL_SECONDS,
+            job_id=candidates[0],
+        )
+        return {"state": "scheduled", "job_id": str(job.id)}
 
 def process_llm_recovery_sweep_task() -> dict[str, int | bool]:
     """RQ task that periodically recovers pending/stale/retryable LLM evaluation rows."""
-    paused = bool(get_llm_evaluation_queue_pause_status().get("paused"))
     enqueued = 0
     try:
+        paused = bool(get_llm_evaluation_queue_pause_status().get("paused"))
         if not paused:
             enqueued = enqueue_stale_or_retryable_evaluations(
                 limit=_recovery_sweep_page_size(),
@@ -1048,9 +1082,13 @@ def process_llm_recovery_sweep_task() -> dict[str, int | bool]:
                 enqueue_reason="resume_sweep",
             )
             monitor_nvidia_catalog()
-        return {"paused": paused, "enqueued": enqueued}
-    finally:
-        try:
+    except Exception:
+        # RQ will reschedule this same job until retries run out. Don't
+        # create a second chain alongside it.
+        current = get_current_job()
+        if current is None or not current.retries_left:
             schedule_llm_recovery_sweep()
-        except Exception:
-            logger.warning("Could not schedule next LLM recovery sweep", exc_info=True)
+        raise
+    # Propagate scheduling failures so RQ can retry the sweep itself.
+    schedule_llm_recovery_sweep()
+    return {"paused": paused, "enqueued": enqueued}
