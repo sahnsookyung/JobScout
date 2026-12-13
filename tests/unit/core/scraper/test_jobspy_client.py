@@ -308,7 +308,7 @@ class TestPollStatus:
         client = JobSpyClient(
             base_url="http://jobspy:8000",
             poll_interval_seconds=1,
-            job_timeout_seconds=0,
+            job_timeout_seconds=10,
         )
         client.session = MagicMock()
         client.session.get.side_effect = requests.ConnectionError("connection reset")
@@ -393,7 +393,7 @@ class TestWaitForResult:
 
         call_count = 0
 
-        def poll_side_effect(task_id, req_timeout=None):
+        def poll_side_effect(task_id, req_timeout=None, *, deadline=None):
             nonlocal call_count
             call_count += 1
             if call_count >= 2:
@@ -410,7 +410,7 @@ class TestWaitForResult:
         client = JobSpyClient(poll_interval_seconds=1, job_timeout_seconds=2)
         call_count = 0
 
-        def poll_side_effect(task_id, req_timeout=None):
+        def poll_side_effect(task_id, req_timeout=None, *, deadline=None):
             nonlocal call_count
             call_count += 1
             if call_count == 1:

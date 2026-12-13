@@ -21,6 +21,7 @@ from core.app_context import AppContext
 from core.operational_alerts import report_incident
 from core.scraper.jobspy_client import (
     JobSpyTaskError,
+    has_required_job_fields,
     iter_scraper_sites,
     jobspy_failure_class,
     jobspy_retry_after_seconds,
@@ -150,18 +151,25 @@ def run_job_etl(ctx: AppContext, stop_event: threading.Event) -> None:
                 site_name = sites[0] if isinstance(sites, list) else sites
                 logger.info(f"Processing {len(jobs)} jobs for {site_name}")
                 ingest_failed = False
+                invalid_rows = 0
                 for job in jobs:
                     if stop_event.is_set():
                         break
+                    if not has_required_job_fields(job):
+                        invalid_rows += 1
+                        continue
                     try:
                         with job_uow() as repo:
                             ctx.job_etl_service.ingest_one(repo, job, site_name)
+                        total_jobs_gathered += 1
                     except Exception:
                         ingest_failed = True
                         logger.error("Ingest failed for site=%s", site_name)
+                if invalid_rows:
+                    logger.warning("Skipped %d invalid jobs for site=%s", invalid_rows, site_name)
+                    report_incident("scraper", "invalid_response", provider="jobspy")
                 if ingest_failed:
                     report_incident("scraper", "ingest_failed", provider="jobspy")
-                total_jobs_gathered += len(jobs)
         except Exception as e:
             kind = jobspy_failure_class(e)
             logger.error("Error processing scraper %s (%s)", scraper_cfg.site_type, kind)

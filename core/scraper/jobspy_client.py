@@ -33,6 +33,14 @@ _FAILURE_MESSAGES = {
 }
 
 
+def has_required_job_fields(job: object) -> bool:
+    """The ETL importer skips records that lack a title or company."""
+    return isinstance(job, dict) and all(
+        isinstance(job.get(field), str) and job[field].strip()
+        for field in ("title", "company_name")
+    )
+
+
 def iter_scraper_sites(scrapers: Iterable[ScraperConfig]) -> Iterator[ScraperConfig]:
     """Keep task outcomes, source attribution and locks independent per site."""
     for config in scrapers:
@@ -127,6 +135,13 @@ def _log_jobspy_retry(state: RetryCallState) -> None:
         logging.WARNING if operation == "submission" else logging.INFO,
         "Retrying JobSpy %s after attempt %d (%s)", operation, state.attempt_number,
         jobspy_failure_class(state.outcome.exception()),
+    )
+
+
+def _stop_jobspy_poll(state: RetryCallState) -> bool:
+    deadline = state.kwargs.get("deadline")
+    return state.attempt_number >= 3 or (
+        deadline is not None and time.monotonic() + state.upcoming_sleep >= deadline
     )
 
 
@@ -300,21 +315,28 @@ class JobSpyClient:
             }
 
     @retry(
-        stop=stop_after_attempt(3),
+        stop=_stop_jobspy_poll,
         wait=wait_fixed(1),
         retry=retry_if_exception(_is_retryable_error),
         before_sleep=_log_jobspy_retry,
         reraise=True,
     )
     def _poll_status(
-        self, 
-        task_id: str, 
-        request_timeout_s: Optional[int] = None
+        self,
+        task_id: str,
+        request_timeout_s: Optional[float] = None,
+        *,
+        deadline: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Poll job status once."""
         if not self.base_url:
             raise RuntimeError("JobSpy API URL is not configured")
         timeout = request_timeout_s or self.request_timeout_seconds
+        if deadline is not None:
+            # Recompute after each retry sleep, not just before the first GET.
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise JobSpyTaskError("JobSpy scrape timed out", failure_class="timeout")
         response = self.session.get(  # codeql[py/partial-ssrf] URL is config-driven (config.yaml), not user-supplied
             f"{self.base_url}/status/{task_id}",
             timeout=timeout,
@@ -354,9 +376,10 @@ class JobSpyClient:
             raise _jobspy_task_failure(result)
         if status == "completed":
             jobs = result.get("data")
-            if isinstance(jobs, list) and all(isinstance(job, dict) for job in jobs):
+            if isinstance(jobs, list) and (not jobs or any(isinstance(job, dict) for job in jobs)):
                 logger.info("JobSpy scrape completed. Found %d jobs.", len(jobs))
-                return jobs
+                # Keep row positions for per-job ingestion errors in a mixed batch.
+                return [job if isinstance(job, dict) else {} for job in jobs]
         raise JobSpyTaskError("Invalid JobSpy response", failure_class="invalid_response")
 
     @staticmethod
@@ -390,12 +413,14 @@ class JobSpyClient:
         request_timeout = request_timeout_s or self.request_timeout_seconds
         deadline = time.monotonic() + job_timeout
         remaining = job_timeout
-        while True:
+        while remaining > 0:
             if self._is_cancelled(task_id, stop_event):
                 return None
             try:
-                timeout = min(request_timeout, remaining) if remaining > 0 else request_timeout
-                status_result = self._poll_status(task_id, timeout)
+                timeout = min(request_timeout, remaining)
+                status_result = self._poll_status(task_id, timeout, deadline=deadline)
+                if time.monotonic() >= deadline:
+                    break
                 poll_result = self._handle_poll_result(task_id, status_result)
                 if poll_result is not None:
                     return poll_result
@@ -420,8 +445,6 @@ class JobSpyClient:
             interval = min(max(0, poll_interval), remaining)
             self._sleep_for_poll_interval(interval, stop_event)
             remaining = min(remaining - interval, deadline - time.monotonic())
-            if remaining <= 0:
-                break
 
         if self._is_cancelled(task_id, stop_event):
             return None

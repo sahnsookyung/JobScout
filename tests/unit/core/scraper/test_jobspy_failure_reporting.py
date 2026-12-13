@@ -1,7 +1,7 @@
 """Scrape failures must remain distinct from a completed, empty search."""
 
 import threading
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
@@ -111,3 +111,27 @@ def test_deadline_limits_sleep_and_prevents_an_extra_poll() -> None:
         client._poll_status.assert_called_once()
         assert client._poll_status.call_args.args[1] <= 3
         assert client._sleep_for_poll_interval.call_args.args[0] <= 3
+
+
+@pytest.mark.parametrize(("budget", "attempts"), [(1, 1), (2, 2)])
+def test_poll_retries_stay_within_budget(budget: int, attempts: int) -> None:
+    now = 100.0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    response = requests.Response()
+    response.status_code = 503
+    with (
+        JobSpyClient(base_url="https://example.invalid", job_timeout_seconds=budget) as client,
+        patch("time.monotonic", side_effect=lambda: now),
+        patch("time.sleep", side_effect=advance),
+    ):
+        client.session.get = MagicMock(return_value=response)
+        with pytest.raises(JobSpyTaskError) as caught:
+            client.wait_for_result("task", raise_on_failure=True)
+    assert caught.value.failure_class == "unavailable"
+    assert client.session.get.call_count == attempts
+    assert [call.kwargs["timeout"] for call in client.session.get.call_args_list] == list(range(budget, 0, -1))
+    assert now < 100.0 + budget

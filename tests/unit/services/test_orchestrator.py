@@ -4012,8 +4012,8 @@ class TestScrapeSingleScraper:
 
         mock_ctx.jobspy_client.wait_for_result = MagicMock(
             return_value=[
-                {"title": "Dev 1", "company": "Acme"},
-                {"title": "Dev 2", "company": "Beta"},
+                {"title": "Dev 1", "company_name": "Acme"},
+                {"title": "Dev 2", "company_name": "Beta"},
             ]
         )
 
@@ -4069,9 +4069,9 @@ class TestScrapeSingleScraper:
 
         mock_ctx.jobspy_client.wait_for_result = MagicMock(
             return_value=[
-                {"title": "Dev 1"},
-                {"title": "Dev 2"},
-                {"title": "Dev 3"},
+                {"title": "Dev 1", "company_name": "Acme"},
+                {"title": "Dev 2", "company_name": "Acme"},
+                {"title": "Dev 3", "company_name": "Acme"},
             ]
         )
 
@@ -4139,7 +4139,7 @@ class TestRunAllScrapers:
 
         mock_jobspy = MagicMock()
         mock_jobspy.submit_scrape = MagicMock(return_value="task-123")
-        mock_jobspy.wait_for_result = MagicMock(return_value=[{"title": "Dev"}])
+        mock_jobspy.wait_for_result = MagicMock(return_value=[{"title": "Dev", "company_name": "Acme"}])
 
         mock_etl = MagicMock()
 

@@ -88,7 +88,7 @@ async def test_one_failed_site_does_not_discard_other_imports_or_leak_details(ca
         client.submit_scrape = Mock(side_effect=["first", "second"])
         client._poll_status = Mock(side_effect=[
             {"status": "failed", "error": "429 for private-url", "retry_after_seconds": 8},
-            {"status": "completed", "data": [{"title": "Engineer"}]},
+            {"status": "completed", "data": [{"title": "Engineer", "company_name": "Acme"}]},
         ])
         ctx = SimpleNamespace(config=SimpleNamespace(scrapers=[cfg]), jobspy_client=client)
         result = await _service().run_all_scrapers(ctx, redis)
@@ -104,7 +104,7 @@ async def test_one_failed_site_does_not_discard_other_imports_or_leak_details(ca
     assert [call.kwargs["mapping"]["state"] for call in redis.hset.await_args_list] == [
         "running", "failed", "running", "idle",
     ]
-    ingest.assert_called_once_with(ctx, {"title": "Engineer"}, "japandev")
+    ingest.assert_called_once_with(ctx, {"title": "Engineer", "company_name": "Acme"}, "japandev")
     report.assert_called_once_with("scraper", "rate_limited", provider="jobspy", retry_after_seconds=8)
 
 
@@ -119,3 +119,31 @@ async def test_empty_success_reports_no_incident() -> None:
     assert result["outcome"] == "empty"
     assert result["errors"] == []
     report.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_scraper_counts_only_usable_records(mixed: bool) -> None:
+    valid = {"title": "Engineer", "company_name": "Acme"}
+    rows = [{}, None, {"title": "   ", "company_name": "Acme"}, {"title": "Engineer"}]
+    if mixed:
+        rows.insert(2, valid)
+    cfg = ScraperConfig(site_type=["tokyodev"])
+    with (
+        JobSpyClient() as client,
+        patch("services.orchestrator.scrape_pipeline.report_incident") as report,
+        patch("services.orchestrator.scrape_pipeline._ingest_scraped_job") as ingest,
+    ):
+        client.submit_scrape = Mock(return_value="task")
+        client._poll_status = Mock(return_value={"status": "completed", "data": rows})
+        ctx = SimpleNamespace(config=SimpleNamespace(scrapers=[cfg]), jobspy_client=client)
+        result = await _service().run_all_scrapers(ctx, AsyncMock())
+    assert result["total_scraped"] == len(rows)
+    assert result["total_jobs"] == (1 if mixed else 0)
+    assert result["outcome"] == ("partial_failure" if mixed else "failed")
+    assert result["results_by_scraper"][0]["ingest_failed"] == 4
+    report.assert_called_once_with("scraper", "invalid_response", provider="jobspy", retry_after_seconds=None)
+    if mixed:
+        ingest.assert_called_once_with(ctx, valid, "tokyodev")
+    else:
+        ingest.assert_not_called()

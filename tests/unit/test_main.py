@@ -91,7 +91,9 @@ def test_run_job_etl_happy_path_ingests_jobs_and_runs_orchestrator() -> None:
         job_etl_service=MagicMock(),
     )
     ctx.jobspy_client.submit_scrape.return_value = "scrape-task"
-    ctx.jobspy_client.wait_for_result.return_value = [{"id": 1}, {"id": 2}]
+    ctx.jobspy_client.wait_for_result.return_value = [
+        {"title": "Engineer", "company_name": "Acme"}, {"title": "Analyst", "company_name": "Beta"},
+    ]
     repo = MagicMock()
 
     with (
@@ -134,7 +136,7 @@ def test_run_job_etl_logs_scraper_and_ingest_failures_then_aborts_without_orches
         job_etl_service=MagicMock(),
     )
     ctx.jobspy_client.submit_scrape.side_effect = [RuntimeError("scrape failed"), "scrape-task"]
-    ctx.jobspy_client.wait_for_result.return_value = [{"id": 1}]
+    ctx.jobspy_client.wait_for_result.return_value = [{}, {"title": "Engineer", "company_name": "Acme"}]
     ctx.job_etl_service.ingest_one.side_effect = RuntimeError("ingest failed")
     repo = MagicMock()
 
@@ -146,7 +148,8 @@ def test_run_job_etl_logs_scraper_and_ingest_failures_then_aborts_without_orches
     ):
         legacy_main.run_job_etl(ctx, threading.Event())
 
-    assert [item.args[1] for item in report.call_args_list] == ["scrape_failed", "ingest_failed"]
+    ctx.job_etl_service.ingest_one.assert_called_once()
+    assert [item.args[1] for item in report.call_args_list] == ["scrape_failed", "invalid_response", "ingest_failed"]
     start_stage.assert_not_called()
 
 

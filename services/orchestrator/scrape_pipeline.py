@@ -26,6 +26,7 @@ from core.redis_streams import (
 from core.operational_alerts import report_incident
 from core.scraper.jobspy_client import (
     JobSpyTaskError,
+    has_required_job_fields,
     iter_scraper_sites,
     jobspy_failure_class,
     jobspy_failure_message,
@@ -254,20 +255,23 @@ class ScrapePipelineService:
             )
             jobs_imported = 0
             ingest_errors: List[str] = []
-            if jobs:
-                for index, job in enumerate(jobs, start=1):
-                    try:
-                        await _run_sync_call(_ingest_scraped_job, ctx, job, scraper_id)
-                        jobs_imported += 1
-                    except Exception:
-                        ingest_errors.append(f"job {index}: import failed")
-                        self.logger.error("Ingest failed for %s job %s", scraper_id, index)
+            for index, job in enumerate(jobs, start=1):
+                if not has_required_job_fields(job):
+                    ingest_errors.append(f"job {index}: invalid title or company")
+                    failure_class = failure_class or "invalid_response"
+                    continue
+                try:
+                    await _run_sync_call(_ingest_scraped_job, ctx, job, scraper_id)
+                    jobs_imported += 1
+                except Exception:
+                    failure_class = "ingest_failed"
+                    ingest_errors.append(f"job {index}: import failed")
+                    self.logger.error("Ingest failed for %s job %s", scraper_id, index)
 
             self.logger.info("Scraped %s jobs from %s", len(jobs), scraper_id)
             ingest_failed = len(ingest_errors)
             if ingest_failed:
                 error = f"ingest failed for {ingest_failed} of {len(jobs)} jobs"
-                failure_class = "ingest_failed"
             return {
                 "scraper_id": scraper_id,
                 "jobs_scraped": len(jobs),
