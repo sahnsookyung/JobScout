@@ -72,6 +72,22 @@ def evaluation_identity_clause(
     )
 
 
+def evaluation_match_link_clause(tenant_id: Any) -> ColumnElement[bool]:
+    """Require a visible match for the same owner, job and resume as the review."""
+    return (
+        select(JobMatch.id)
+        .join(JobPost, JobPost.id == JobMatch.job_post_id)
+        .where(
+            JobMatch.id == LlmMatchEvaluation.job_match_id,
+            JobMatch.owner_id == LlmMatchEvaluation.owner_id,
+            JobMatch.job_post_id == LlmMatchEvaluation.job_post_id,
+            JobMatch.resume_fingerprint == LlmMatchEvaluation.resume_fingerprint,
+            match_visibility_clause(tenant_id),
+        )
+        .exists()
+    )
+
+
 def _visible_match_query(owner_id: Any, tenant_id: Any) -> Select[tuple[JobMatch]]:
     return (
         select(JobMatch)
@@ -315,6 +331,7 @@ class MatchLlmEvaluationService:
                 LlmMatchEvaluation.owner_id == owner_id,
                 LlmMatchEvaluation.job_match_id == match.id,
                 LlmMatchEvaluation.deleted_at.is_(None),
+                evaluation_match_link_clause(effective_tenant_id),
             )
             .order_by(LlmMatchEvaluation.created_at.desc())
         )
@@ -368,19 +385,11 @@ class MatchLlmEvaluationService:
             evidence_hash=hashes["evidence_hash"],
         )
 
-        if existing is not None and existing.status in {LLM_EVALUATION_PENDING, LLM_EVALUATION_RUNNING}:
-            if force:
-                raise LlmJudgeConflictError("An LLM evaluation is already running for this match.")
-            return EvaluationResult(existing, reused=True)
-
-        if existing is not None and not force and self._is_reusable(existing):
+        if existing is not None and self._reuse_cached_evaluation(existing, match, force=force):
             return EvaluationResult(existing, reused=True)
 
         self._check_daily_quota(owner_id)
-        if existing is not None and force:
-            self._tombstone(existing)
-            self.db.flush()
-        elif existing is not None:
+        if existing is not None:
             self._tombstone(existing)
             self.db.flush()
 
@@ -402,7 +411,9 @@ class MatchLlmEvaluationService:
                 judge_config_hash=hashes["judge_config_hash"],
                 evidence_hash=hashes["evidence_hash"],
             )
-            if existing_after_race is None:
+            if existing_after_race is None or not self._reuse_cached_evaluation(
+                existing_after_race, match, force=False,
+            ):
                 raise
             return EvaluationResult(existing_after_race, reused=True)
 
@@ -447,12 +458,7 @@ class MatchLlmEvaluationService:
             evidence_hash=hashes["evidence_hash"],
         )
 
-        if existing is not None and existing.status in {LLM_EVALUATION_PENDING, LLM_EVALUATION_RUNNING}:
-            if force:
-                raise LlmJudgeConflictError("An LLM evaluation is already running for this match.")
-            return EvaluationStartResult(existing, reused=True, should_run=False)
-
-        if existing is not None and not force and self._is_reusable(existing):
+        if existing is not None and self._reuse_cached_evaluation(existing, match, force=force):
             return EvaluationStartResult(existing, reused=True, should_run=False)
 
         self._check_daily_quota(owner_id)
@@ -478,7 +484,9 @@ class MatchLlmEvaluationService:
                 judge_config_hash=hashes["judge_config_hash"],
                 evidence_hash=hashes["evidence_hash"],
             )
-            if existing_after_race is None:
+            if existing_after_race is None or not self._reuse_cached_evaluation(
+                existing_after_race, match, force=False,
+            ):
                 raise
             return EvaluationStartResult(existing_after_race, reused=True, should_run=False)
 
@@ -490,6 +498,24 @@ class MatchLlmEvaluationService:
             provider_payload=judge_input.provider_payload,
             truncation=judge_input.truncation,
         )
+
+    def _reuse_cached_evaluation(
+        self, evaluation: LlmMatchEvaluation, match: JobMatch, *, force: bool,
+    ) -> bool:
+        """Reuse an exact cache hit, repairing only a deleted match link."""
+        if evaluation.job_match_id is not None and evaluation.job_match_id != match.id:
+            raise LookupError("Evaluation not found")
+        if evaluation.status in {LLM_EVALUATION_PENDING, LLM_EVALUATION_RUNNING}:
+            if force:
+                raise LlmJudgeConflictError("An LLM evaluation is already running for this match.")
+        elif force or not self._is_reusable(evaluation):
+            return False
+        # ON DELETE SET NULL preserves results across match replacement. The
+        # cache lookup already checked owner, tenant, job, resume and inputs.
+        if evaluation.job_match_id is None:
+            evaluation.job_match_id = match.id
+            self.db.commit()
+        return True
 
     def _get_worker_evaluation(self, evaluation_id: uuid.UUID) -> Optional[LlmMatchEvaluation]:
         stmt = select(LlmMatchEvaluation).where(evaluation_identity_clause(
@@ -575,6 +601,8 @@ class MatchLlmEvaluationService:
             self.db.commit()
             return evaluation
 
+        if evaluation.job_match_id is None:
+            evaluation.job_match_id = match.id
         if evaluation.status == LLM_EVALUATION_FAILED:
             evaluation.status = LLM_EVALUATION_PENDING
             evaluation.retryable = False
@@ -750,6 +778,7 @@ class MatchLlmEvaluationService:
             LlmMatchEvaluation.id == evaluation_id,
             LlmMatchEvaluation.owner_id == owner_id,
             LlmMatchEvaluation.deleted_at.is_(None),
+            evaluation_match_link_clause(tenant_id),
         )
         if tenant_id is None:
             stmt = stmt.where(LlmMatchEvaluation.tenant_id.is_(None))
@@ -1393,7 +1422,12 @@ class MatchLlmEvaluationService:
             return list(
                 self.db.query(JobMatchRequirement)
                 .options(joinedload(JobMatchRequirement.requirement))
-                .filter(JobMatchRequirement.job_match_id == match.id)
+                .filter(
+                    JobMatchRequirement.job_match_id == match.id,
+                    JobMatchRequirement.requirement.has(
+                        JobRequirementUnit.job_post_id == self._match_job_id(match),
+                    ),
+                )
                 .order_by(JobMatchRequirement.created_at.asc(), JobMatchRequirement.id.asc())
                 .all()
             )

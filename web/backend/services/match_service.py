@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from core.llm_evaluation import (
     MatchLlmEvaluationService,
+    evaluation_match_link_clause,
     normalize_llm_score,
     score_quality_metadata,
 )
@@ -28,6 +29,7 @@ from database.models import (
     JobMatch,
     JobMatchRequirement,
     JobPost,
+    JobRequirementUnit,
     LlmMatchEvaluation,
     MatchSelectionItem,
     MatchSelectionRun,
@@ -438,6 +440,7 @@ class MatchService:
                 LlmMatchEvaluation.owner_id == owner_id,
                 LlmMatchEvaluation.job_match_id.in_(match_ids),
                 LlmMatchEvaluation.deleted_at.is_(None),
+                evaluation_match_link_clause(tenant_id),
             )
             .order_by(LlmMatchEvaluation.job_match_id.asc(), LlmMatchEvaluation.created_at.desc())
         )
@@ -462,9 +465,7 @@ class MatchService:
             by_match_id.setdefault(str(evaluation.job_match_id), evaluation)
 
         for match in matches:
-            evaluation = by_match_id.get(str(getattr(match, "id", "")))
-            if evaluation is not None:
-                setattr(match, "llm_evaluation", evaluation)
+            match.llm_evaluation = by_match_id.get(str(getattr(match, "id", "")))
 
     @staticmethod
     def _empty_llm_rerank_metadata(reason: str) -> Dict[str, Any]:
@@ -673,7 +674,8 @@ class MatchService:
             req_matches = self.db.query(JobMatchRequirement).options(
                 joinedload(JobMatchRequirement.requirement)
             ).filter(
-                JobMatchRequirement.job_match_id == match_id
+                JobMatchRequirement.job_match_id == match.id,
+                JobMatchRequirement.requirement.has(JobRequirementUnit.job_post_id == match.job_post_id),
             ).all()
 
             requirements = [self._to_requirement_detail(req) for req in req_matches]
@@ -1130,6 +1132,7 @@ class MatchService:
             LlmMatchEvaluation.job_match_id == match.id,
             LlmMatchEvaluation.resume_fingerprint == match.resume_fingerprint,
             LlmMatchEvaluation.deleted_at.is_(None),
+            evaluation_match_link_clause(tenant_id),
         )
         if tenant_id is None:
             query = query.filter(LlmMatchEvaluation.tenant_id.is_(None))
