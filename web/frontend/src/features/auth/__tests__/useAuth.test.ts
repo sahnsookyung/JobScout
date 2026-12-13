@@ -16,7 +16,7 @@ vi.mock('@/utils/indexedDB', () => ({
 }));
 
 import { cloudAuthApi } from '@/services/cloudAuthApi';
-import { API_AUTH_FAILURE_EVENT } from '@/services/api';
+import { API_AUTH_FAILURE_EVENT, apiClient } from '@/services/api';
 import type { CloudAuthExchangeResponse, CloudTenant, CloudUser } from '@/types/api';
 import { deleteOwnerResumes } from '@/utils/indexedDB';
 import { useAuth, __resetAuthForTests } from '../useAuth';
@@ -679,6 +679,13 @@ describe('useAuth', () => {
     });
 
     describe('session lifecycle', () => {
+        const tenant = (suffix: string): CloudTenant => ({
+            id: `00000000-0000-4000-8000-00000000020${suffix}`,
+            name: suffix,
+            is_default: true,
+            role: 'member',
+        });
+
         beforeEach(() => {
             vi.useFakeTimers();
         });
@@ -686,6 +693,166 @@ describe('useAuth', () => {
         afterEach(() => {
             vi.clearAllTimers();
             vi.useRealTimers();
+        });
+
+        it('restores hosted bearer memberships and rechecks them when refresh returns no tenants', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            seedRefreshableSession();
+            vi.mocked(cloudAuthApi.listTenants)
+                .mockResolvedValueOnce(axiosResponse([tenant('1')]))
+                .mockResolvedValueOnce(axiosResponse([tenant('2')]));
+            vi.mocked(cloudAuthApi.refreshSession).mockResolvedValueOnce(refreshResponse('rotated'));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            expect(result.current.selectedTenantId).toBe(tenant('1').id);
+            await advanceRefreshWindow();
+            expect(cloudAuthApi.listTenants).toHaveBeenLastCalledWith('rotated');
+            expect(result.current.selectedTenantId).toBe(tenant('2').id);
+            expect(result.current.token).toBe('rotated');
+        });
+
+        it('switches to cookie-only refresh without sending the old bearer to the membership lookup', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            seedRefreshableSession();
+            vi.mocked(cloudAuthApi.listTenants).mockResolvedValue(axiosResponse([tenant('1')]));
+            vi.mocked(cloudAuthApi.refreshSession).mockResolvedValueOnce(axiosResponse({
+                user: buildCloudUser(REFRESH_USER), token_type: 'Bearer', tenants: [],
+            }));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            const deadline = result.current.expiresAt;
+            await advanceRefreshWindow();
+            expect(cloudAuthApi.listTenants).toHaveBeenLastCalledWith(null);
+            expect(result.current.token).toBeNull();
+            expect(result.current.expiresAt).toBe(deadline);
+            expect(result.current.selectedTenantId).toBe(tenant('1').id);
+        });
+
+        it('binds an Axios request at dispatch and discards its response after switching users', async () => {
+            const { result } = renderHook(() => useAuth());
+            act(() => result.current.login({ id: 'a', email: 'a@example.com', name: 'A' }, 'first', [tenant('1')]));
+            const deferred = createDeferred<void>();
+            const request = apiClient.get('/matches', {
+                adapter: async (config) => {
+                    expect(config.headers.Authorization).toBe('Bearer first');
+                    expect(config.headers['X-Tenant-Id']).toBe(tenant('1').id);
+                    await deferred.promise;
+                    return { ...axiosResponse({ private: true }), config };
+                },
+            });
+            act(() => result.current.login({ id: 'b', email: 'b@example.com', name: 'B' }, 'second', [tenant('2')]));
+            deferred.resolve();
+            await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+            expect(result.current.user?.id).toBe('b');
+        });
+
+        it('does not let delayed refresh membership lookup overwrite another login', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            seedRefreshableSession();
+            const stale = createDeferred<AxiosResponse<CloudTenant[]>>();
+            vi.mocked(cloudAuthApi.listTenants)
+                .mockResolvedValueOnce(axiosResponse([tenant('1')]))
+                .mockReturnValueOnce(stale.promise);
+            vi.mocked(cloudAuthApi.refreshSession).mockResolvedValueOnce(refreshResponse('rotated'));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            await advanceRefreshWindow();
+            act(() => result.current.login({ id: 'b', email: 'b@example.com', name: 'B' }, 'new-token', [tenant('2')]));
+            stale.resolve(axiosResponse([tenant('3')]));
+            await flushAuthEffects();
+            expect(result.current.user?.id).toBe('b');
+            expect(result.current.token).toBe('new-token');
+            expect(result.current.selectedTenantId).toBe(tenant('2').id);
+        });
+
+        it('lets a new account refresh while the old refresh is still pending', async () => {
+            const pending = createRefreshDeferred();
+            seedRefreshableSession();
+            vi.mocked(cloudAuthApi.refreshSession)
+                .mockReturnValueOnce(pending.promise)
+                .mockResolvedValueOnce(refreshResponse('refreshed-b', { id: 'b', email: 'b@example.com' }));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            await advanceRefreshWindow();
+            act(() => result.current.login(
+                { id: 'b', email: 'b@example.com', name: 'B' },
+                makeJwt({ exp: Math.floor(Date.now() / 1000) + 62 }),
+            ));
+            await advanceRefreshWindow();
+            expect(result.current.token).toBe('refreshed-b');
+            pending.reject({ response: { status: 401 } });
+            await flushAuthEffects();
+            expect(result.current.user?.id).toBe('b');
+        });
+
+        it('can retry while a previous stored-session restore is stalled', async () => {
+            const stale = createDeferred<AxiosResponse<CloudUser>>();
+            storeAuthSession();
+            vi.mocked(cloudAuthApi.getCurrentUser)
+                .mockReturnValueOnce(stale.promise)
+                .mockResolvedValueOnce(axiosResponse(buildCloudUser()));
+            const { result } = renderHook(() => useAuth());
+            act(() => result.current.retrySession());
+            await flushAuthEffects();
+            stale.reject({ response: { status: 401 } });
+            await flushAuthEffects();
+            expect(result.current.isReady).toBe(true);
+            expect(result.current.user?.id).toBe('user-1');
+        });
+
+        it('expires hosted cookie sessions at their hard deadline without proactive refresh', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            const expires = Math.floor(Date.now() / 1000) + 75;
+            vi.mocked(cloudAuthApi.getCurrentUser).mockResolvedValueOnce(
+                axiosResponse({ ...buildCloudUser(), session_expires_at: expires }),
+            );
+            vi.mocked(cloudAuthApi.listTenants).mockResolvedValueOnce(axiosResponse([tenant('1')]));
+            const { result } = renderHook(() => useAuth());
+            expect(result.current.isReady).toBe(false);
+            await flushAuthEffects();
+            expect(result.current.selectedTenantId).toBe(tenant('1').id);
+            await act(async () => { await vi.advanceTimersByTimeAsync(75_000); });
+            expect(cloudAuthApi.refreshSession).not.toHaveBeenCalled();
+            expect(result.current.user).toBeNull();
+            expect(result.current.selectedTenantId).toBeNull();
+            expect(deleteOwnerResumes).toHaveBeenCalledWith('user-1');
+        });
+
+        it('keeps a failed hosted logout signed out on reload until an explicit new login', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            mockCurrentUser();
+            vi.mocked(cloudAuthApi.listTenants).mockResolvedValueOnce(axiosResponse([tenant('1')]));
+            vi.mocked(cloudAuthApi.logout).mockRejectedValueOnce(new Error('offline'));
+            const old = renderHook(() => useAuth());
+            await flushAuthEffects();
+            act(() => old.result.current.logout());
+            old.unmount();
+            __resetAuthForTests();
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            expect(cloudAuthApi.getCurrentUser).toHaveBeenCalledTimes(1);
+            expect(result.current.user).toBeNull();
+            act(() => result.current.login({ id: 'b', email: 'b@example.com', name: 'B' }, [tenant('2')]));
+            expect(result.current.selectedTenantId).toBe(tenant('2').id);
+            expect(localStorage.getItem('jobscout_session_event')).not.toBe('signed-out');
+        });
+
+        it('clears stale state on another tab signing in without erasing its credentials', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            mockCurrentUser();
+            vi.mocked(cloudAuthApi.listTenants).mockResolvedValueOnce(axiosResponse([tenant('1')]));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            localStorage.setItem('jobscout_auth', 'new account');
+            localStorage.setItem('jobscout_tenant_id', tenant('2').id);
+            act(() => {
+                window.dispatchEvent(new StorageEvent('storage', { key: 'jobscout_session_event', newValue: 'new' }));
+            });
+            expect(result.current.user).toBeNull();
+            expect(result.current.selectedTenantId).toBeNull();
+            expect(localStorage.getItem('jobscout_auth')).toBe('new account');
+            expect(localStorage.getItem('jobscout_tenant_id')).toBe(tenant('2').id);
+            expect(cloudAuthApi.logout).not.toHaveBeenCalled();
         });
 
         it('clears the previously verified workspace when the next account has none', () => {
@@ -728,6 +895,43 @@ describe('useAuth', () => {
             expect(cloudAuthApi.getCurrentUser).toHaveBeenCalled();
             expect(result.current.user?.name).toBe('Fresh User');
             expect(result.current.isReady).toBe(true);
+        });
+
+        it('avoids two unauthenticated requests on a fresh same-origin production visit', async () => {
+            vi.stubEnv('PROD', true);
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            expect(cloudAuthApi.getCurrentUser).not.toHaveBeenCalled();
+            expect(cloudAuthApi.listTenants).not.toHaveBeenCalled();
+            expect(result.current.isReady).toBe(true);
+            expect(result.current.user).toBeNull();
+        });
+
+        it('does not fetch memberships for an expired session', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            vi.mocked(cloudAuthApi.getCurrentUser).mockRejectedValueOnce({ status: 401 });
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            expect(cloudAuthApi.listTenants).not.toHaveBeenCalled();
+            expect(result.current.restoreError).toBeNull();
+            expect(result.current.user).toBeNull();
+        });
+
+        it('retries cookie restoration after throttling without showing a stale dashboard', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            vi.mocked(cloudAuthApi.getCurrentUser)
+                .mockRejectedValueOnce({ status: 429 })
+                .mockResolvedValueOnce(axiosResponse(buildCloudUser()));
+            vi.mocked(cloudAuthApi.listTenants).mockResolvedValueOnce(axiosResponse([tenant('1')]));
+            const { result } = renderHook(() => useAuth());
+            await flushAuthEffects();
+            expect(result.current.restoreError).toBeTruthy();
+            expect(result.current.user).toBeNull();
+            act(() => result.current.retrySession());
+            await flushAuthEffects();
+            expect(result.current.user?.id).toBe('user-1');
+            expect(result.current.restoreError).toBeNull();
+            expect(cloudAuthApi.listTenants).toHaveBeenCalledTimes(1);
         });
 
         it('bootstraps a hosted cookie session when auth is required', async () => {

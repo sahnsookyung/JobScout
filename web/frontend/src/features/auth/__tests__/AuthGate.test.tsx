@@ -102,6 +102,24 @@ describe('AuthGate', () => {
             expect(screen.queryByTestId('google-login-screen')).not.toBeInTheDocument();
         });
 
+        it('drops private component state after switching tenants or losing admin access', () => {
+            const auth = (tenant: string, admin: boolean) => ({
+                user: { email: 'user@example.com', name: 'User', is_platform_admin: admin },
+                token: null, isReady: true, restoreError: null,
+                selectedTenantId: tenant,
+                login: vi.fn(), logout: vi.fn(), retrySession: vi.fn(),
+            });
+            const dashboard = <AuthGate><input aria-label="Private filter" /></AuthGate>;
+            vi.mocked(useAuth).mockReturnValue(auth('first', true));
+            const { rerender } = render(dashboard);
+            for (const next of [auth('second', true), auth('second', false)]) {
+                fireEvent.change(screen.getByRole('textbox'), { target: { value: 'private' } });
+                vi.mocked(useAuth).mockReturnValue(next);
+                rerender(<AuthGate><input aria-label="Private filter" /></AuthGate>);
+                expect(screen.getByRole('textbox')).toHaveValue('');
+            }
+        });
+
         it('hides children when user has only token but no user object', () => {
             vi.mocked(useAuth).mockReturnValue({
                 user: null,

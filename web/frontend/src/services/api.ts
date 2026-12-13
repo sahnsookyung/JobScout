@@ -6,7 +6,7 @@ import { readFreshTurnstileToken, requestTurnstileReset } from '@/utils/turnstil
 
 const TENANT_STORAGE_KEY = 'jobscout_tenant_id';
 const AUTH_STORAGE_KEY = 'jobscout_auth';
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CSRF_COOKIE_NAME = '__Host-jobscout_csrf';
 const MUTATION_METHODS = new Set(['post', 'put', 'patch', 'delete']);
 const TERMINAL_AUTH_FAILURE_CODES = new Set([
@@ -17,6 +17,10 @@ const TERMINAL_AUTH_FAILURE_CODES = new Set([
 ]);
 
 let verifiedTenantId: string | null = null;
+let sessionToken: string | null | undefined;
+let sessionScope = 0;
+let credentialVersion = 0;
+const requestSessions = new WeakMap<object, { scope: number; credentials: number }>();
 
 export const API_AUTH_FAILURE_EVENT = 'jobscout:auth-failure';
 
@@ -67,10 +71,10 @@ function safeLocalStorageRemove(key: string): void {
 
 function normalizedTenantId(value: string | null): string | null {
     const candidate = value?.trim();
-    return candidate && UUID_PATTERN.test(candidate) ? candidate : null;
+    return candidate && UUID_PATTERN.test(candidate) ? candidate.toLowerCase() : null;
 }
 
-export function readRequestedTenantId(): string | null {
+export function readRequestedTenantId(includeStored = true): string | null {
     if (globalThis.window === undefined) {
         return null;
     }
@@ -78,11 +82,14 @@ export function readRequestedTenantId(): string | null {
     const search = globalThis.window?.location?.search ?? globalThis.location?.search ?? '';
     return normalizedTenantId(
         new URLSearchParams(search).get('tenant_id')
-    ) ?? normalizedTenantId(safeLocalStorageGet(TENANT_STORAGE_KEY));
+    ) ?? (includeStored ? normalizedTenantId(safeLocalStorageGet(TENANT_STORAGE_KEY)) : null);
 }
 
-export function setVerifiedTenantId(tenantId: string | null): void {
-    verifiedTenantId = normalizedTenantId(tenantId);
+export function setVerifiedTenantId(tenantId: string | null, persist = true): void {
+    const next = normalizedTenantId(tenantId);
+    if (next !== verifiedTenantId) sessionScope += 1;
+    verifiedTenantId = next;
+    if (!persist) return;
     if (verifiedTenantId) {
         safeLocalStorageSet(TENANT_STORAGE_KEY, verifiedTenantId);
     } else {
@@ -90,16 +97,35 @@ export function setVerifiedTenantId(tenantId: string | null): void {
     }
 }
 
+/** Bind requests to the session in this tab, independent of other tabs' storage. */
+export function setApiSession(token: string | null | undefined, newScope: boolean): void {
+    if (newScope) sessionScope += 1;
+    credentialVersion += 1;
+    sessionToken = token;
+}
+
 function readCsrfCookie(): string | null {
     if (globalThis.document === undefined) {
         return null;
     }
     const prefix = `${CSRF_COOKIE_NAME}=`;
-    const cookie = globalThis.document.cookie
-        .split(';')
-        .map((part) => part.trim())
-        .find((part) => part.startsWith(prefix));
-    return cookie ? decodeURIComponent(cookie.slice(prefix.length)) : null;
+    try {
+        const cookie = globalThis.document.cookie
+            .split(';')
+            .map((part) => part.trim())
+            .find((part) => part.startsWith(prefix));
+        return cookie ? decodeURIComponent(cookie.slice(prefix.length)) : null;
+    } catch {
+        return null;
+    }
+}
+
+export function mayHaveBrowserSession(): boolean {
+    // The same-origin hosted server sets a readable CSRF cookie alongside
+    // every HttpOnly session. Its presence is only a hint to query /me.
+    if (!import.meta.env.PROD || typeof window === 'undefined') return true;
+    const base = new URL(apiClient.defaults.baseURL ?? '/api', window.location.href);
+    return base.origin !== window.location.origin || Boolean(readCsrfCookie());
 }
 
 function isProductionLike(): boolean {
@@ -135,14 +161,17 @@ function emitHostedAuthFailure(error: NormalizedApiError): void {
 
 apiClient.interceptors.request.use(
     (config) => {
-        const storedToken = readStoredToken();
-        if (storedToken) {
+        requestSessions.set(config, { scope: sessionScope, credentials: credentialVersion });
+        const authRequest = config.url?.startsWith('/cloud/auth/');
+        const googleLogin = config.url?.startsWith('/cloud/auth/google/');
+        const storedToken = sessionToken === undefined ? readStoredToken() : sessionToken;
+        if (storedToken && !googleLogin && config.headers?.Authorization == null) {
             config.headers = config.headers ?? {};
             config.headers.Authorization = `Bearer ${storedToken}`;
         }
-        const tenantId = verifiedTenantId ?? (isProductionLike() ? null : readRequestedTenantId());
-        if (tenantId) {
-            if (!verifiedTenantId && !isProductionLike()) {
+        const tenantId = verifiedTenantId ?? (hostedAuthRequired() ? null : readRequestedTenantId());
+        if (tenantId && !authRequest) {
+            if (!verifiedTenantId && !hostedAuthRequired()) {
                 safeLocalStorageSet(TENANT_STORAGE_KEY, tenantId);
             }
             config.headers = config.headers ?? {};
@@ -168,7 +197,9 @@ apiClient.interceptors.request.use(
         }
         return config;
     },
-    (error) => Promise.reject(error)
+    (error) => { throw error; },
+    // Read credentials before logout or a tenant switch can change them.
+    { synchronous: true }
 );
 
 export class NormalizedApiError extends Error {
@@ -267,10 +298,24 @@ function normalizeApiError(error: AxiosError): NormalizedApiError {
 }
 
 apiClient.interceptors.response.use(
-    (response) => response,
+    (response) => {
+        const captured = requestSessions.get(response.config);
+        if (captured && captured.scope !== sessionScope) {
+            throw new DOMException('The active session changed.', 'AbortError');
+        }
+        return response;
+    },
     (error: AxiosError) => {
+        const captured = error.config && requestSessions.get(error.config);
+        if (captured && captured.scope !== sessionScope) {
+            return Promise.reject(new DOMException('The active session changed.', 'AbortError'));
+        }
         const normalised = normalizeApiError(error);
-        emitHostedAuthFailure(normalised);
+        // Auth requests handle their own failures against their expected session.
+        if (!error.config?.url?.startsWith('/cloud/auth/')
+            && (!captured || captured.credentials === credentialVersion)) {
+            emitHostedAuthFailure(normalised);
+        }
         if (
             normalised.status === 403
             && /turnstile verification/i.test(`${normalised.message} ${normalised.detail ?? ''}`)
@@ -294,7 +339,8 @@ function readStoredToken(): string | null {
             return null;
         }
 
-        const parsed = JSON.parse(raw) as { token?: unknown };
+        const parsed = JSON.parse(raw) as { token?: unknown; expires_at?: number };
+        if (parsed.expires_at != null && parsed.expires_at <= Date.now()) return null;
         return typeof parsed.token === 'string' && parsed.token.length > 0
             ? parsed.token
             : null;

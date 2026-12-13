@@ -63,7 +63,7 @@ vi.mock('axios', () => {
     };
 });
 
-import { API_AUTH_FAILURE_EVENT, apiClient, readRequestedTenantId, setVerifiedTenantId } from '../api';
+import { API_AUTH_FAILURE_EVENT, apiClient, readRequestedTenantId, setApiSession, setVerifiedTenantId } from '../api';
 import {
     hasTurnstileVerification,
     storeTurnstileVerification,
@@ -78,6 +78,7 @@ describe('apiClient', () => {
         vi.unstubAllEnvs();
         vi.clearAllMocks();
         sessionStorage.clear();
+        setApiSession(undefined, true);
         setVerifiedTenantId(null);
         Object.defineProperty(globalThis, 'window', {
             value: originalWindow,
@@ -348,6 +349,17 @@ describe('apiClient', () => {
             expect(readRequestedTenantId()).toBeNull();
         });
 
+        it.each([
+            '10000000-0000-0000-0000-000000000001',
+            '0192E451-257A-7F4D-B1BF-0068253613C4',
+        ])('sends the verified PostgreSQL workspace ID %s', (id) => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            setVerifiedTenantId(id);
+            const { requestHandler } = getMockHandlers();
+            const request = requestHandler.fulfilled({ url: '/matches', headers: {} });
+            expect(request.headers['X-Tenant-Id']).toBe(id.toLowerCase());
+        });
+
         it('should skip token lookup when window is unavailable', () => {
             const getItem = vi.fn();
             Object.defineProperty(globalThis, 'window', {
@@ -443,15 +455,52 @@ describe('apiClient', () => {
             expect(result).toEqual(mockConfig);
         });
 
-        it('should reject on error', async () => {
+        it('throws before dispatch when synchronous credential setup fails', () => {
             const error = new Error('Request error');
             const { requestHandler } = getMockHandlers();
 
-            await expect(requestHandler.rejected(error)).rejects.toBe(error);
+            expect(() => requestHandler.rejected(error)).toThrow(error);
+        });
+
+        it('only uses verified workspaces in hosted mode and never scopes the sign-in exchange', () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            const tenant = '00000000-0000-4000-8000-000000000201';
+            Object.defineProperty(globalThis, 'localStorage', {
+                value: { getItem: (key: string) => key === 'jobscout_tenant_id' ? tenant : null },
+                configurable: true,
+            });
+            const { requestHandler } = getMockHandlers();
+            const request = (url: string) => requestHandler.fulfilled({ url, headers: {} }).headers;
+            expect(request('/matches')['X-Tenant-Id']).toBeUndefined();
+            setApiSession('older-token', true);
+            setVerifiedTenantId(tenant);
+            expect(request('/matches')).toMatchObject({ 'X-Tenant-Id': tenant, Authorization: 'Bearer older-token' });
+            expect(request('/cloud/auth/google/exchange')).toEqual({});
+            expect(request('/cloud/auth/google/nonce')).toEqual({});
+            expect(request('/cloud/auth/logout')).toEqual({ Authorization: 'Bearer older-token' });
         });
     });
 
     describe('response interceptor', () => {
+        it('discards old workspace responses and delayed unauthorized errors after a new login', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            const listener = vi.fn();
+            window.addEventListener(API_AUTH_FAILURE_EVENT, listener);
+            try {
+                const { requestHandler, responseHandler } = getMockHandlers();
+                const request = requestHandler.fulfilled({ headers: {}, url: '/matches' });
+                setVerifiedTenantId('00000000-0000-4000-8000-000000000201');
+                expect(() => responseHandler.fulfilled({ config: request })).toThrow('active session changed');
+                const error = createMockError({ message: 'Unauthorized', status: 401 });
+                error.config = requestHandler.fulfilled({ headers: {}, url: '/matches' });
+                setApiSession('new-account', true);
+                await expect(responseHandler.rejected(error)).rejects.toMatchObject({ name: 'AbortError' });
+                expect(listener).not.toHaveBeenCalled();
+            } finally {
+                window.removeEventListener(API_AUTH_FAILURE_EVENT, listener);
+            }
+        });
+
         it('should pass through successful responses', () => {
             const mockResponse = {
                 data: { success: true },

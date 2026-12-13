@@ -1,4 +1,6 @@
 import { render, screen, act } from '@testing-library/react';
+import { AxiosError, AxiosHeaders } from 'axios';
+import { NormalizedApiError } from '@/services/api';
 import { GoogleLoginScreen } from '../GoogleLoginScreen';
 import { useAuth } from '../useAuth';
 import { cloudAuthApi } from '@/services/cloudAuthApi';
@@ -21,6 +23,7 @@ vi.mock('@/services/cloudAuthApi', () => ({
     cloudAuthApi: {
         createGoogleLoginNonce: vi.fn(),
         exchangeGoogleCredential: vi.fn(),
+        listTenants: vi.fn(),
     },
 }));
 
@@ -73,14 +76,14 @@ describe('GoogleLoginScreen', () => {
             ).toBeInTheDocument();
         });
 
-        it('presents the repository as the primary option for uninvited visitors', () => {
+        it('offers hosted and local access without assuming invitations are required', () => {
             render(<GoogleLoginScreen />);
 
-            expect(screen.getByText(/hosted workshop is invite-only/i)).toBeInTheDocument();
+            expect(screen.getByText(/if this workshop requires an invitation/i)).toBeInTheDocument();
             expect(
                 screen.getByRole('link', { name: /view source & run locally/i })
             ).toHaveAttribute('href', 'https://github.com/sahnsookyung/JobScout');
-            expect(screen.getByText('Already invited?')).toBeInTheDocument();
+            expect(screen.getByText('Continue with Google')).toBeInTheDocument();
         });
 
         it('appends the Google GSI script to document.head', () => {
@@ -353,6 +356,59 @@ describe('GoogleLoginScreen', () => {
                 expect.objectContaining({ email: 'user@test.com', name: 'Test User' }),
                 'app-token-123'
             );
+        });
+
+        it('keeps verified tenant choices when a hosted login also returns a token', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            const { mockLogin, fire } = await setupLoginCallback();
+            const user = { id: 'u', email: 'u@example.com', name: 'User' };
+            const tenants = [{ id: 't', name: 'Team', is_default: true, role: 'member' }];
+            vi.mocked(cloudAuthApi.exchangeGoogleCredential).mockResolvedValueOnce({
+                data: { access_token: 'token', user, tenants, selected_tenant_id: 't' },
+            } as never);
+            await act(async () => { await fire('credential'); });
+            expect(mockLogin).toHaveBeenCalledWith(expect.objectContaining(user), 'token', tenants, 't');
+        });
+
+        it('checks returned memberships before finishing a hosted cookie-only login', async () => {
+            vi.stubEnv('VITE_AUTH_REQUIRED', 'true');
+            const { mockLogin, fire } = await setupLoginCallback();
+            const user = { id: 'u', email: 'u@example.com', name: 'User' };
+            const tenants = [{ id: 't', name: 'Team', is_default: true, role: 'member' }];
+            vi.mocked(cloudAuthApi.exchangeGoogleCredential).mockResolvedValueOnce({
+                data: { user, tenants: [] },
+            } as never);
+            vi.mocked(cloudAuthApi.listTenants).mockResolvedValueOnce({ data: tenants } as never);
+            await act(async () => { await fire('credential'); });
+            expect(cloudAuthApi.listTenants).toHaveBeenCalledOnce();
+            expect(mockLogin).toHaveBeenCalledWith(expect.objectContaining(user), tenants);
+        });
+
+        it('explains a temporary sign-in rate limit', async () => {
+            const { fire } = await setupLoginCallback();
+            const error = new AxiosError('rate limited');
+            error.response = {
+                status: 429, statusText: 'Too Many Requests', data: {}, headers: {},
+                config: { headers: new AxiosHeaders() },
+            };
+            vi.mocked(cloudAuthApi.exchangeGoogleCredential).mockRejectedValueOnce(error);
+            await act(async () => { await fire('credential'); });
+            expect(screen.getByRole('alert')).toHaveTextContent('Too many sign-in requests');
+        });
+
+        it('recognizes a normalized invite-only rejection from the API client', async () => {
+            const { fire } = await setupLoginCallback();
+            const originalError = new AxiosError('forbidden');
+            originalError.response = {
+                status: 403, statusText: 'Forbidden', data: {},
+                config: { headers: new AxiosHeaders() },
+                headers: { 'x-jobscout-auth-code': 'cloud.auth.access_closed' },
+            };
+            vi.mocked(cloudAuthApi.exchangeGoogleCredential).mockRejectedValueOnce(
+                new NormalizedApiError({ originalError, status: 403, code: 'common.http.403', message: 'Forbidden' }),
+            );
+            await act(async () => { await fire('credential'); });
+            expect(screen.getByRole('alert')).toHaveTextContent('not approved for the hosted demo');
         });
 
         it('includes the returned picture in the stored user', async () => {

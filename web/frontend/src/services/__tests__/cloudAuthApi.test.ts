@@ -138,4 +138,21 @@ describe('cloudAuthApi', () => {
         expect(mockGet).toHaveBeenCalledWith('/cloud/auth/tenants');
         expect(result.data[0].id).toBe('tenant-1');
     });
+
+    it('serializes refresh, failed logout and the next sign-in to preserve cookie order', async () => {
+        let release!: () => void;
+        const pending = new Promise<void>((resolve) => { release = resolve; });
+        mockPost.mockReturnValueOnce(pending as never)
+            .mockRejectedValueOnce(new Error('unavailable'))
+            .mockResolvedValueOnce({ data: { access_token: 'next' } });
+        const refresh = cloudAuthApi.refreshSession();
+        const logout = cloudAuthApi.logout().catch(() => undefined);
+        const exchange = cloudAuthApi.exchangeGoogleCredential('credential', 'nonce');
+        expect(mockPost).toHaveBeenCalledTimes(1);
+        release();
+        await Promise.all([refresh, logout, exchange]);
+        expect(mockPost.mock.calls.map(([url]) => url)).toEqual([
+            '/cloud/auth/refresh', '/cloud/auth/logout', '/cloud/auth/google/exchange',
+        ]);
+    });
 });

@@ -1,5 +1,6 @@
 import { isAxiosError } from 'axios';
 import { useEffect, useRef, useState } from 'react';
+import { NormalizedApiError } from '@/services/api';
 import { cloudAuthApi } from '@/services/cloudAuthApi';
 import { useAuth } from './useAuth';
 
@@ -34,8 +35,12 @@ const INVITE_ONLY_SIGN_IN_ERROR =
     'This Google account is not approved for the hosted demo. View the repository or contact the maintainer for access.';
 
 function signInErrorMessage(error: unknown): string {
-    if (isAxiosError(error) && error.response?.status === 403) {
-        const authCode = error.response.headers?.['x-jobscout-auth-code'];
+    const original = error instanceof NormalizedApiError ? error.originalError : error;
+    if (isAxiosError(original) && original.response?.status === 429) {
+        return 'Too many sign-in requests. Please wait a minute and try again.';
+    }
+    if (isAxiosError(original) && original.response?.status === 403) {
+        const authCode = original.response.headers?.['x-jobscout-auth-code'];
         if (typeof authCode === 'string' && INVITE_ONLY_AUTH_CODES.has(authCode)) {
             return INVITE_ONLY_SIGN_IN_ERROR;
         }
@@ -58,6 +63,8 @@ export function GoogleLoginScreen() {
         let nonceExpiryTimer: ReturnType<typeof setTimeout> | null = null;
         let activeNonceExpiresAtMs: number | null = null;
         let nonceRetryAttempt = 0;
+        let latestNonceRequest = 0;
+        let activeNonce: string | null = null;
         const scriptId = 'google-gsi';
         if (!document.getElementById(scriptId)) {
             const script = document.createElement('script');
@@ -70,6 +77,7 @@ export function GoogleLoginScreen() {
 
         async function initButton() {
             if (!globalThis.google || !buttonRef.current) return;
+            const nonceRequest = ++latestNonceRequest;
             let nonce: string;
             let expiresAt: number;
             try {
@@ -77,7 +85,7 @@ export function GoogleLoginScreen() {
                 nonce = response.data.nonce;
                 expiresAt = response.data.expires_at;
             } catch {
-                if (isMountedRef.current) {
+                if (isMountedRef.current && latestNonceRequest === nonceRequest) {
                     setAuthError(SECURE_SIGN_IN_ERROR);
                     if (
                         activeNonceExpiresAtMs === null ||
@@ -106,8 +114,9 @@ export function GoogleLoginScreen() {
                 }
                 return;
             }
-            if (!isMountedRef.current) return;
+            if (!isMountedRef.current || latestNonceRequest !== nonceRequest) return;
             nonceRetryAttempt = 0;
+            activeNonce = nonce;
             activeNonceExpiresAtMs = expiresAt * 1000;
             setAuthError((currentError) =>
                 currentError === SECURE_SIGN_IN_ERROR ? null : currentError
@@ -131,6 +140,7 @@ export function GoogleLoginScreen() {
             }, refreshDelay);
             nonceExpiryTimer = setTimeout(() => {
                 activeNonceExpiresAtMs = null;
+                activeNonce = null;
                 nonceExpiryTimer = null;
                 buttonRef.current?.replaceChildren();
             }, Math.max(activeNonceExpiresAtMs - Date.now(), 0));
@@ -140,7 +150,7 @@ export function GoogleLoginScreen() {
                 client_id: clientId,
                 nonce,
                 callback: async (response: GoogleCredentialResponse) => {
-                    if (!isMountedRef.current) return;
+                    if (!isMountedRef.current || nonce !== activeNonce) return;
                     const attemptId = exchangeAttemptRef.current + 1;
                     exchangeAttemptRef.current = attemptId;
                     setIsSigningIn(true);
@@ -151,19 +161,27 @@ export function GoogleLoginScreen() {
                             nonce
                         );
                         if (!isMountedRef.current || attemptId !== exchangeAttemptRef.current) return;
-                        const { user, access_token: accessToken, tenants = [] } = exchange.data;
-                        login(
-                            {
-                                id: user.id,
-                                email: user.email,
-                                name: user.name,
-                                picture: user.picture ?? undefined,
-                                is_platform_admin: user.is_platform_admin,
-                                data_expires_at: user.data_expires_at,
-                                session_expires_at: user.session_expires_at,
-                            },
-                            accessToken ?? tenants
-                        );
+                        const { user, access_token: accessToken, selected_tenant_id: selected } = exchange.data;
+                        const hosted = import.meta.env.PROD
+                            || String(import.meta.env.VITE_AUTH_REQUIRED ?? '').toLowerCase() === 'true';
+                        const tenants = hosted && !exchange.data.tenants?.length
+                            ? (await cloudAuthApi.listTenants(accessToken ?? null)).data
+                            : exchange.data.tenants ?? [];
+                        if (!isMountedRef.current || attemptId !== exchangeAttemptRef.current) return;
+                        const identity = {
+                            id: user.id,
+                            email: user.email,
+                            name: user.name,
+                            picture: user.picture ?? undefined,
+                            is_platform_admin: user.is_platform_admin,
+                            data_expires_at: user.data_expires_at,
+                            session_expires_at: user.session_expires_at,
+                        };
+                        if (selected || (accessToken && tenants.length)) {
+                            login(identity, accessToken ?? tenants, accessToken ? tenants : undefined, selected);
+                        } else {
+                            login(identity, accessToken ?? tenants);
+                        }
                     } catch (error) {
                         if (!isMountedRef.current || attemptId !== exchangeAttemptRef.current) return;
                         setAuthError(signInErrorMessage(error));
@@ -193,6 +211,8 @@ export function GoogleLoginScreen() {
 
         return () => {
             isMountedRef.current = false;
+            activeNonce = null;
+            latestNonceRequest += 1;
             exchangeAttemptRef.current += 1;
             clearInterval(interval);
             if (nonceRefreshTimer) {
@@ -216,13 +236,13 @@ export function GoogleLoginScreen() {
                 </div>
 
                 <div className="px-8 py-8">
-                    <p className="caption">Private hosted demo</p>
+                    <p className="caption">Hosted demo</p>
                     <h1 className="mt-2 text-[26px] font-medium leading-tight tracking-tight text-ink">
                         Explore JobScout on your own terms.
                     </h1>
                     <p className="mt-3 max-w-sm text-[14px] leading-relaxed text-ink-soft">
-                        The hosted workshop is invite-only so its shared AI capacity stays reliable.
-                        Everyone else can run the complete open-source project locally.
+                        Sign in below to try the hosted workshop or run the complete
+                        open-source project on your own computer.
                     </p>
 
                     <a
@@ -238,13 +258,13 @@ export function GoogleLoginScreen() {
 
                     <div className="my-7 flex items-center gap-3" aria-hidden="true">
                         <span className="h-px flex-1 bg-rule" />
-                        <span className="caption">Approved access</span>
+                        <span className="caption">Hosted access</span>
                         <span className="h-px flex-1 bg-rule" />
                     </div>
 
-                    <p className="text-[14px] font-medium text-ink">Already invited?</p>
+                    <p className="text-[14px] font-medium text-ink">Continue with Google</p>
                     <p className="mt-1 text-[13px] leading-relaxed text-ink-soft">
-                        Sign in with the Google account approved by the maintainer.
+                        If this workshop requires an invitation, use the email address that was invited.
                     </p>
 
                     <div className="mt-5 flex justify-center">

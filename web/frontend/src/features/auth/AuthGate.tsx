@@ -1,4 +1,4 @@
-import { type ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { useAuth } from './useAuth';
 import { GoogleLoginScreen } from './GoogleLoginScreen';
 
@@ -32,7 +32,7 @@ export function AuthGate({ children }: AuthGateProps) {
 }
 
 function AuthGateInner({ children }: AuthGateProps) {
-    const { user, isReady, restoreError, retrySession, logout } = useAuth();
+    const { user, isReady, restoreError, retrySession, logout, selectedTenantId, tenants, loginRevision } = useAuth();
 
     if (!isReady) {
         return (
@@ -90,5 +90,8 @@ function AuthGateInner({ children }: AuthGateProps) {
         return <GoogleLoginScreen />;
     }
 
-    return <>{children}</>;
+    // Reset locally held filters, forms and modal contents along with private queries.
+    const role = tenants?.find((tenant) => tenant.id === selectedTenantId)?.role;
+    const scope = JSON.stringify([user.id ?? user.email, selectedTenantId, role, Boolean(user.is_platform_admin), loginRevision]);
+    return <Fragment key={scope}>{children}</Fragment>;
 }

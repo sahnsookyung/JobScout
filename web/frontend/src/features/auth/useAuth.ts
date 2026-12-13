@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 
-import { API_AUTH_FAILURE_EVENT, readRequestedTenantId, setVerifiedTenantId } from '@/services/api';
+import {
+    API_AUTH_FAILURE_EVENT, mayHaveBrowserSession, readRequestedTenantId, setApiSession, setVerifiedTenantId,
+} from '@/services/api';
 import { cloudAuthApi } from '@/services/cloudAuthApi';
 import { clearPrivateQueryCache, setPrivateQueryScope } from '@/services/queryClient';
 import type { CloudTenant } from '@/types/api';
@@ -25,6 +27,7 @@ interface AuthState {
     expires_at?: number | null;
     is_ready: boolean;
     restore_error: string | null;
+    login_revision?: number;
 }
 
 interface UseAuthResult {
@@ -32,15 +35,22 @@ interface UseAuthResult {
     token: string | null;
     tenants?: CloudTenant[];
     selectedTenantId?: string | null;
+    loginRevision?: number;
     isReady: boolean;
     restoreError: string | null;
-    login: (user: AuthUser, tokenOrTenants: string | CloudTenant[]) => void;
+    login: (
+        user: AuthUser, tokenOrTenants: string | CloudTenant[],
+        memberships?: CloudTenant[], selectedTenantId?: string | null,
+    ) => void;
     logout: () => void;
     retrySession: () => void;
     expiresAt?: number | null;
 }
 
 const STORAGE_KEY = 'jobscout_auth';
+const SESSION_EVENT_KEY = 'jobscout_session_event';
+const SIGNED_OUT = 'signed-out';
+const MAX_TIMER_DELAY = 2_147_483_647;
 const TOKEN_REFRESH_SKEW_MS = 60_000;
 const FALLBACK_TOKEN_TTL_MS = 55 * 60 * 1000;
 const BOOTSTRAP_RETRY_DELAY_MS = 15_000;
@@ -103,16 +113,20 @@ function decodeTokenExpiry(token: string): number {
     return Date.now() + FALLBACK_TOKEN_TTL_MS;
 }
 
-function selectVerifiedTenant(tenants: CloudTenant[]): string | null {
-    const requestedTenantId = readRequestedTenantId();
+function selectVerifiedTenant(
+    tenants: CloudTenant[], user: AuthUser, suggested?: string | null,
+): string | null {
+    const previous = getAuthState();
+    const sameUser = previous.user && (user.id ?? user.email) === (previous.user.id ?? previous.user.email);
+    const requestedTenantId = readRequestedTenantId(!previous.user || Boolean(sameUser && !previous.selected_tenant_id));
     const selected =
-        tenants.find((tenant) => tenant.id === requestedTenantId)
+        tenants.find((tenant) => tenant.id.toLowerCase() === requestedTenantId)
+        ?? tenants.find((tenant) => sameUser && tenant.id === previous.selected_tenant_id)
+        ?? tenants.find((tenant) => tenant.id === suggested)
         ?? tenants.find((tenant) => tenant.is_default)
         ?? tenants[0]
         ?? null;
-    const selectedTenantId = selected?.id ?? null;
-    setVerifiedTenantId(selectedTenantId);
-    return selectedTenantId;
+    return selected?.id ?? null;
 }
 
 function createAuthState(
@@ -120,10 +134,11 @@ function createAuthState(
     token: string | null,
     expiresAt: number | null = null,
     isReady = true,
-    tenants: CloudTenant[] = []
+    tenants: CloudTenant[] = [],
+    selectedTenantId?: string | null,
 ): AuthState {
     const dataExpiry = user.data_expires_at ? Date.parse(user.data_expires_at) : null;
-    const sessionExpiry = user.session_expires_at ? user.session_expires_at * 1000 : null;
+    const sessionExpiry = user.session_expires_at != null ? user.session_expires_at * 1000 : null;
     const providedExpiry = token ? expiresAt ?? decodeTokenExpiry(token) : expiresAt;
     const expiryCandidates = [providedExpiry, dataExpiry, sessionExpiry].filter(
         (value): value is number => typeof value === 'number' && Number.isFinite(value)
@@ -132,7 +147,7 @@ function createAuthState(
         user,
         token,
         tenants,
-        selected_tenant_id: selectVerifiedTenant(tenants),
+        selected_tenant_id: selectVerifiedTenant(tenants, user, selectedTenantId),
         expires_at: expiryCandidates.length > 0 ? Math.min(...expiryCandidates) : null,
         is_ready: isReady,
         restore_error: null,
@@ -158,15 +173,14 @@ function clearExpiryTimer(): void {
 }
 
 function clearOwnerClientState(ownerId?: string): void {
-    clearPrivateQueryCache();
     if (ownerId) {
         void deleteOwnerResumes(ownerId).catch(() => undefined);
     }
-    setResumeOwnerContext(null);
-    setPrivateQueryScope(null, null);
-    if (typeof localStorage !== 'undefined') {
+    try {
         localStorage.removeItem('jobscout_show_hidden');
         localStorage.removeItem('jobscout_llm_ordering');
+    } catch {
+        // A blocked storage API must not interrupt sign-out.
     }
     clearTurnstileVerification();
 }
@@ -184,41 +198,64 @@ function getAuthState(): AuthState {
 }
 
 function persistAuthState(next: AuthState): void {
-    if (import.meta.env.PROD || typeof localStorage === 'undefined') {
-        return;
+    try {
+        if (import.meta.env.PROD || !next.user || !next.token) {
+            localStorage.removeItem(STORAGE_KEY);
+            return;
+        }
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            user: next.user, token: next.token, expires_at: next.expires_at,
+        }));
+    } catch {
+        // Retain the active session in memory if storage is unavailable.
     }
-    if (!next.user || !next.token) {
-        localStorage.removeItem(STORAGE_KEY);
-        return;
-    }
-
-    localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-            user: next.user,
-            token: next.token,
-            expires_at: next.expires_at,
-        })
-    );
 }
 
-function applyAuthState(next: AuthState): void {
+function signalSessionChange(signedOut: boolean): void {
+    if (!hostedAuthRequired()) return;
+    try {
+        localStorage.setItem(SESSION_EVENT_KEY, signedOut ? SIGNED_OUT : crypto.randomUUID());
+    } catch {
+        // Storage may be disabled. This tab still clears all private state.
+    }
+}
+
+function advanceSession(): void {
+    authVersion += 1;
+    refreshInFlight = null;
+    bootstrapInFlight = null;
+    cookieBootstrapInFlight = null;
+}
+
+function applyAuthState(next: AuthState, explicitLogin = false): void {
     const previous = getAuthState();
     const identityChanged = (previous.user?.id ?? previous.user?.email)
         !== (next.user?.id ?? next.user?.email);
     const tenantChanged = previous.selected_tenant_id !== next.selected_tenant_id;
+    const privilegesChanged = Boolean(previous.user?.is_platform_admin) !== Boolean(next.user?.is_platform_admin)
+        || previous.tenants.find((t) => t.id === previous.selected_tenant_id)?.role
+            !== next.tenants.find((t) => t.id === next.selected_tenant_id)?.role;
+    setApiSession(next.token, explicitLogin || identityChanged || tenantChanged || privilegesChanged);
+    setVerifiedTenantId(next.selected_tenant_id);
     if (identityChanged) {
         clearOwnerClientState(previous.user?.id);
-    } else if (tenantChanged) {
+    }
+    // setPrivateQueryScope rotates automatically when the owner ID or tenant changes.
+    if (previous.user?.id === next.user?.id && !tenantChanged
+        && (explicitLogin || identityChanged || privilegesChanged)) {
         clearPrivateQueryCache();
     }
     setResumeOwnerContext(next.user?.id ?? null);
     setPrivateQueryScope(next.user?.id ?? null, next.selected_tenant_id);
     clearBootstrapRetryTimer();
     bootstrapRetryCount = 0;
-    authState = next;
-    authVersion += 1;
+    authState = {
+        ...next,
+        login_revision: explicitLogin ? authVersion + 1 : previous.login_revision,
+    };
+    advanceSession();
     persistAuthState(next);
+    if (explicitLogin) signalSessionChange(false);
     scheduleTokenRefresh();
     emitChange();
 }
@@ -233,25 +270,48 @@ function updateAuthReadiness(isReady: boolean): void {
     emitChange();
 }
 
-function clearAuthState(): void {
-    const previousOwnerId = getAuthState().user?.id;
+function clearAuthState(fromAnotherTab = false): void {
+    const previous = getAuthState();
     clearRefreshTimer();
     clearExpiryTimer();
     clearBootstrapRetryTimer();
     bootstrapRetryCount = 0;
+    hasAttemptedCookieBootstrap = true;
     authState = { ...EMPTY_AUTH_STATE };
-    setVerifiedTenantId(null);
-    authVersion += 1;
-    if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem(STORAGE_KEY);
-    }
-    clearOwnerClientState(previousOwnerId);
+    setApiSession(null, true);
+    setVerifiedTenantId(null, !fromAnotherTab);
+    advanceSession();
+    if (!fromAnotherTab) persistAuthState(authState);
+    if (!previous.user?.id && !previous.selected_tenant_id) clearPrivateQueryCache();
+    setPrivateQueryScope(null, null);
+    setResumeOwnerContext(null);
+    clearOwnerClientState(previous.user?.id);
     emitChange();
+}
+
+function handleAuthFailure(): void {
+    clearAuthState();
+}
+
+function handleSessionChange(event: StorageEvent): void {
+    if (event.key !== SESSION_EVENT_KEY) return;
+    // Another tab now owns the browser cookie. Do not erase its new token or tenant.
+    clearAuthState(true);
 }
 
 function subscribe(listener: () => void): () => void {
     listeners.add(listener);
-    return () => listeners.delete(listener);
+    if (listeners.size === 1 && hostedAuthRequired() && typeof window !== 'undefined') {
+        window.addEventListener(API_AUTH_FAILURE_EVENT, handleAuthFailure);
+        window.addEventListener('storage', handleSessionChange);
+    }
+    return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && typeof window !== 'undefined') {
+            window.removeEventListener(API_AUTH_FAILURE_EVENT, handleAuthFailure);
+            window.removeEventListener('storage', handleSessionChange);
+        }
+    };
 }
 
 function getSnapshot(): AuthState {
@@ -259,34 +319,39 @@ function getSnapshot(): AuthState {
 }
 
 function loadStoredAuth(): AuthState {
+    const empty = { ...EMPTY_AUTH_STATE, is_ready: !hostedAuthRequired() };
     try {
-        if (import.meta.env.PROD || typeof localStorage === 'undefined') {
-            return { ...EMPTY_AUTH_STATE, is_ready: !hostedAuthRequired() };
+        if (hostedAuthRequired() && localStorage.getItem(SESSION_EVENT_KEY) === SIGNED_OUT) {
+            hasAttemptedCookieBootstrap = true;
+            setApiSession(null, true);
+            return EMPTY_AUTH_STATE;
         }
+        if (import.meta.env.PROD) return empty;
         const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return EMPTY_AUTH_STATE;
+        if (!raw) return empty;
         const parsed = JSON.parse(raw) as AuthState;
-        if (!parsed.token || !parsed.user) {
-            return EMPTY_AUTH_STATE;
-        }
-        if (parsed.expires_at && parsed.expires_at <= Date.now()) {
+        if (!parsed.token || typeof parsed.token !== 'string' || !parsed.user) {
             localStorage.removeItem(STORAGE_KEY);
-            return EMPTY_AUTH_STATE;
+            return empty;
         }
+        const expiresAt = typeof parsed.expires_at === 'number'
+            ? parsed.expires_at : decodeTokenExpiry(parsed.token);
+        if (expiresAt <= Date.now()) {
+            localStorage.removeItem(STORAGE_KEY);
+            return empty;
+        }
+        setApiSession(parsed.token, true);
         return {
             user: parsed.user,
             token: parsed.token,
             tenants: [],
             selected_tenant_id: null,
-            expires_at:
-                typeof parsed.expires_at === 'number'
-                    ? parsed.expires_at
-                    : decodeTokenExpiry(parsed.token),
+            expires_at: expiresAt,
             is_ready: false,
             restore_error: null,
         };
     } catch {
-        return EMPTY_AUTH_STATE;
+        return empty;
     }
 }
 
@@ -353,9 +418,17 @@ async function refreshAuthSession(): Promise<void> {
                 return;
             }
             const accessToken = response.data.access_token;
-            if (!accessToken) {
+            if (!accessToken && !hostedAuthRequired()) {
                 return;
             }
+            if (currentAuth.user?.id && currentAuth.user.id !== response.data.user.id) {
+                clearAuthState();
+                return;
+            }
+            const tenants = hostedAuthRequired() && !response.data.tenants?.length
+                ? (await cloudAuthApi.listTenants(accessToken ?? null)).data
+                : response.data.tenants ?? currentAuth.tenants;
+            if (!isCurrentSession(expectedVersion, expectedToken)) return;
             applyAuthState(
                 createAuthState(
                     {
@@ -364,13 +437,14 @@ async function refreshAuthSession(): Promise<void> {
                         name: response.data.user.name,
                         picture: response.data.user.picture ?? undefined,
                         is_platform_admin: response.data.user.is_platform_admin,
-                        data_expires_at: response.data.user.data_expires_at,
-                        session_expires_at: response.data.user.session_expires_at,
+                        data_expires_at: response.data.user.data_expires_at ?? currentAuth.user?.data_expires_at,
+                        session_expires_at: response.data.user.session_expires_at ?? currentAuth.user?.session_expires_at,
                     },
-                    accessToken,
-                    null,
+                    accessToken ?? null,
+                    accessToken ? null : currentAuth.expires_at ?? null,
                     true,
-                    response.data.tenants ?? []
+                    tenants,
+                    response.data.selected_tenant_id,
                 )
             );
         } catch (error) {
@@ -390,7 +464,7 @@ async function refreshAuthSession(): Promise<void> {
                 )
             );
         } finally {
-            refreshInFlight = null;
+            if (authVersion === expectedVersion) refreshInFlight = null;
         }
     })();
 
@@ -401,7 +475,7 @@ function scheduleTokenRefresh(delayOverrideMs?: number): void {
     clearRefreshTimer();
     const currentAuth = getAuthState();
     scheduleSessionExpiry();
-    if (!currentAuth.token || !currentAuth.expires_at) {
+    if (!currentAuth.is_ready || !currentAuth.token || !currentAuth.expires_at) {
         return;
     }
 
@@ -414,21 +488,23 @@ function scheduleTokenRefresh(delayOverrideMs?: number): void {
             ? remainingMs - TOKEN_REFRESH_SKEW_MS
             : Math.min(REFRESH_RETRY_DELAY_MS, remainingMs)
     );
-    refreshTimer = setTimeout(() => {
-        void refreshAuthSession();
-    }, refreshDelay);
+    refreshTimer = refreshDelay > MAX_TIMER_DELAY
+        ? setTimeout(scheduleTokenRefresh, MAX_TIMER_DELAY)
+        : setTimeout(() => { void refreshAuthSession(); }, refreshDelay);
 }
 
 function scheduleSessionExpiry(): void {
     clearExpiryTimer();
     const expiresAt = getAuthState().expires_at;
-    if (!expiresAt) return;
+    if (expiresAt == null) return;
     const delay = expiresAt - Date.now();
     if (delay <= 0) {
         clearAuthState();
         return;
     }
-    expiryTimer = setTimeout(clearAuthState, delay);
+    expiryTimer = delay > MAX_TIMER_DELAY
+        ? setTimeout(scheduleSessionExpiry, MAX_TIMER_DELAY)
+        : setTimeout(clearAuthState, delay);
 }
 
 async function bootstrapStoredSession(): Promise<void> {
@@ -449,6 +525,14 @@ async function bootstrapStoredSession(): Promise<void> {
             if (!isCurrentSession(expectedVersion, expectedToken)) {
                 return;
             }
+            if (currentAuth.user?.id && currentAuth.user.id !== response.data.id) {
+                clearAuthState();
+                return;
+            }
+            const tenants = hostedAuthRequired()
+                ? (await cloudAuthApi.listTenants()).data
+                : currentAuth.tenants;
+            if (!isCurrentSession(expectedVersion, expectedToken)) return;
             applyAuthState(
                 createAuthState(
                     {
@@ -461,7 +545,9 @@ async function bootstrapStoredSession(): Promise<void> {
                         session_expires_at: response.data.session_expires_at,
                     },
                     expectedToken,
-                    currentAuth.expires_at ?? null
+                    currentAuth.expires_at ?? null,
+                    true,
+                    tenants,
                 )
             );
         } catch (error) {
@@ -482,7 +568,7 @@ async function bootstrapStoredSession(): Promise<void> {
             }
             scheduleBootstrapRetry(expectedVersion, expectedToken);
         } finally {
-            bootstrapInFlight = null;
+            if (authVersion === expectedVersion) bootstrapInFlight = null;
         }
     })();
 
@@ -501,13 +587,16 @@ async function bootstrapCookieSession(): Promise<void> {
         return cookieBootstrapInFlight ?? Promise.resolve();
     }
     hasAttemptedCookieBootstrap = true;
+    if (!mayHaveBrowserSession()) {
+        clearAuthState();
+        return;
+    }
     const expectedVersion = authVersion;
     cookieBootstrapInFlight = (async () => {
         try {
-            const [userResponse, tenantsResponse] = await Promise.all([
-                cloudAuthApi.getCurrentUser(),
-                cloudAuthApi.listTenants(),
-            ]);
+            const userResponse = await cloudAuthApi.getCurrentUser();
+            if (authVersion !== expectedVersion) return;
+            const tenantsResponse = await cloudAuthApi.listTenants();
             if (authVersion !== expectedVersion) {
                 return;
             }
@@ -528,12 +617,12 @@ async function bootstrapCookieSession(): Promise<void> {
                     tenantsResponse.data
                 )
             );
-        } catch {
-            if (authVersion === expectedVersion) {
-                clearAuthState();
-            }
+        } catch (error) {
+            if (authVersion !== expectedVersion) return;
+            if (isAuthFailure(error)) clearAuthState();
+            else setRestoreErrorState();
         } finally {
-            cookieBootstrapInFlight = null;
+            if (authVersion === expectedVersion) cookieBootstrapInFlight = null;
         }
     })();
     return cookieBootstrapInFlight;
@@ -542,34 +631,40 @@ async function bootstrapCookieSession(): Promise<void> {
 export function useAuth(): UseAuthResult {
     const auth = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
-    const login = useCallback((user: AuthUser, tokenOrTenants: string | CloudTenant[]) => {
-        hasBootstrappedStoredSession = false;
-        if (Array.isArray(tokenOrTenants)) {
-            applyAuthState(createAuthState(user, null, null, true, tokenOrTenants));
-            return;
-        }
-        applyAuthState(createAuthState(user, tokenOrTenants));
+    const login = useCallback((
+        user: AuthUser, tokenOrTenants: string | CloudTenant[],
+        memberships: CloudTenant[] = [], selectedTenantId?: string | null,
+    ) => {
+        hasBootstrappedStoredSession = hostedAuthRequired();
+        const token = typeof tokenOrTenants === 'string' ? tokenOrTenants : null;
+        const tenants = Array.isArray(tokenOrTenants) ? tokenOrTenants : memberships;
+        applyAuthState(createAuthState(user, token, null, true, tenants, selectedTenantId), true);
     }, []);
 
     const logout = useCallback(() => {
         hasBootstrappedStoredSession = false;
         hasAttemptedCookieBootstrap = true;
-        const maybeLogout = cloudAuthApi.logout?.();
-        clearAuthState();
-        void maybeLogout?.catch(() => undefined);
+        signalSessionChange(true);
+        try {
+            void cloudAuthApi.logout?.()?.catch(() => undefined);
+        } finally {
+            clearAuthState();
+        }
     }, []);
 
     const retrySession = useCallback(() => {
         const currentAuth = getAuthState();
+        advanceSession();
         if (!currentAuth.token) {
             hasAttemptedCookieBootstrap = false;
+            updateAuthReadiness(false);
             void bootstrapCookieSession();
             return;
         }
         clearBootstrapRetryTimer();
         bootstrapRetryCount = 0;
         hasBootstrappedStoredSession = false;
-        authVersion += 1;
+        clearRefreshTimer();
         authState = {
             ...currentAuth,
             is_ready: false,
@@ -585,25 +680,12 @@ export function useAuth(): UseAuthResult {
         void bootstrapCookieSession();
     }, []);
 
-    useEffect(() => {
-        if (!hostedAuthRequired() || globalThis.window === undefined) {
-            return undefined;
-        }
-
-        const handleAuthFailure = () => {
-            clearAuthState();
-        };
-        globalThis.window.addEventListener(API_AUTH_FAILURE_EVENT, handleAuthFailure);
-        return () => {
-            globalThis.window.removeEventListener(API_AUTH_FAILURE_EVENT, handleAuthFailure);
-        };
-    }, []);
-
     return {
         user: auth.user,
         token: auth.token,
         tenants: auth.tenants,
         selectedTenantId: auth.selected_tenant_id,
+        loginRevision: auth.login_revision,
         isReady: auth.is_ready,
         restoreError: auth.restore_error,
         expiresAt: auth.expires_at ?? null,
@@ -625,4 +707,6 @@ export function __resetAuthForTests(): void {
     bootstrapRetryCount = 0;
     authVersion = 0;
     authState = null;
+    setApiSession(undefined, true);
+    setVerifiedTenantId(null, false);
 }
