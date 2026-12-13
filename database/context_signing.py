@@ -17,12 +17,12 @@ INSECURE_DATABASE_CONTEXT_SECRETS = frozenset({"change-me", "replace-me"})
 
 def database_context_signing_enabled() -> bool:
     """Return whether database-enforced RLS activation is enabled."""
-    return os.getenv("JOBSCOUT_CLOUD_ACTIVATE_RLS", "false").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    value = os.getenv("JOBSCOUT_CLOUD_ACTIVATE_RLS", "false").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError("JOBSCOUT_CLOUD_ACTIVATE_RLS must be a boolean")
 
 
 def database_context_secret_is_configured() -> bool:
@@ -37,8 +37,8 @@ def database_context_secret_is_valid(secret: str) -> bool:
     normalized = secret.strip()
     return (
         len(normalized) >= MIN_DATABASE_CONTEXT_SECRET_LENGTH
-        and normalized not in INSECURE_DATABASE_CONTEXT_SECRETS
-        and not normalized.startswith("replace-")
+        and normalized.lower() not in INSECURE_DATABASE_CONTEXT_SECRETS
+        and not normalized.lower().startswith(("replace-", "change-me"))
     )
 
 

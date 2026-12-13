@@ -259,6 +259,12 @@ preferences, notifications, and user-owned pipeline runs cascade with the user.
 See the private deployment README/runbook for the staged public-mode and
 two-account verification process.
 
+For an independent deployment, [the optional PostgreSQL policies](database/rls/README.md)
+provide a starting point for an administrator-managed activation. The ordinary
+bootstrap intentionally leaves hosted roles and activation to the operator.
+With signing enabled, request and worker sessions reject missing or unforced
+private tables, owner roles, and roles that bypass row security.
+
 ## Testing
 
 Run backend tests:

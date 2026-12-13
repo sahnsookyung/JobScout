@@ -1,9 +1,10 @@
 import contextlib
+import os
 import threading
 from contextvars import ContextVar
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.config_loader import load_config_data
@@ -20,42 +21,69 @@ RLS_SIGNATURE_INFO_KEY = "jobscout.context_signature"
 _worker_user_id: ContextVar[str | None] = ContextVar("jobscout_worker_user_id", default=None)
 _worker_tenant_id: ContextVar[str | None] = ContextVar("jobscout_worker_tenant_id", default=None)
 
+# Keep this list in sync with the private tables in the ORM. The hosted layer
+# manages its own activation migration. Never assume signing implies enforcement.
+RLS_TABLES = (
+    "users", "user_auth_identity", "user_files", "user_feature_capability",
+    "candidate_preferences", "structured_resume", "resume_processing_state",
+    "resume_upload", "resume_section_embedding", "resume_evidence_unit_embedding",
+    "job_match", "job_match_requirement", "match_selection_run", "match_selection_item",
+    "llm_match_evaluation", "resume_variant", "notification_tracker",
+    "user_notification_settings", "user_notification_channel", "pipeline_run",
+    "pipeline_run_stage",
+)
+_SET_CONTEXT_SQL = """
+    SELECT pg_catalog.set_config('jobscout.user_id', :user_id, true),
+           pg_catalog.set_config('jobscout.tenant_id', :tenant_id, true),
+           pg_catalog.set_config('jobscout.context_signature', :signature, true)
+"""
+_SET_CONTEXT = text(_SET_CONTEXT_SQL)
+_SET_SIGNED_CONTEXT = text(_SET_CONTEXT_SQL + """
+    , NOT EXISTS (
+        SELECT 1 FROM pg_catalog.unnest(CAST(:tables AS text[])) AS expected(name)
+        LEFT JOIN pg_catalog.pg_class AS c ON c.oid = pg_catalog.to_regclass(expected.name)
+        WHERE c.oid IS NULL OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
+           OR NOT pg_catalog.row_security_active(c.oid)
+           OR pg_catalog.pg_has_role(c.relowner, 'USAGE')
+    ) AS protected
+""")
+
 
 def current_database_user_id() -> str | None:
     """Return the server-installed request/message owner, never a tenant owner."""
     return _worker_user_id.get()
 
 
+def current_database_tenant_id() -> str | None:
+    """Return the trusted workspace installed for this request or worker."""
+    return _worker_tenant_id.get()
+
+
 class ContextSession(Session):
     """Session carrying transaction-scoped identity for PostgreSQL RLS."""
 
 
-def _apply_database_context(connection, session: Session) -> None:
-    user_id = session.info.get(RLS_USER_INFO_KEY)
-    if user_id is None:
-        user_id = _worker_user_id.get()
-    tenant_id = session.info.get(RLS_TENANT_INFO_KEY)
-    if tenant_id is None:
-        tenant_id = _worker_tenant_id.get()
-
-    settings = {
-        RLS_USER_INFO_KEY: user_id,
-        RLS_TENANT_INFO_KEY: tenant_id,
+def _apply_database_context(connection: Connection, session: Session) -> None:
+    # An explicit identity is a pair. Never borrow a missing half from the
+    # surrounding worker, even when an explicit global tenant is None.
+    if RLS_USER_INFO_KEY in session.info or RLS_TENANT_INFO_KEY in session.info:
+        user_id = session.info.get(RLS_USER_INFO_KEY)
+        tenant_id = session.info.get(RLS_TENANT_INFO_KEY)
+    else:
+        user_id = current_database_user_id()
+        tenant_id = current_database_tenant_id()
+    params = {
+        "user_id": "" if user_id is None else str(user_id),
+        "tenant_id": "" if tenant_id is None else str(tenant_id),
+        "signature": "",
     }
     if database_context_signing_enabled():
-        settings[RLS_SIGNATURE_INFO_KEY] = sign_database_context(
-            user_id=user_id,
-            tenant_id=tenant_id,
-        )
-
-    for setting_name, setting_value in settings.items():
-        connection.execute(
-            text("SELECT set_config(:name, :value, true)"),
-            {
-                "name": setting_name,
-                "value": "" if setting_value is None else str(setting_value),
-            },
-        )
+        params["signature"] = sign_database_context(user_id=user_id, tenant_id=tenant_id)
+        result = connection.execute(_SET_SIGNED_CONTEXT, {**params, "tables": list(RLS_TABLES)})
+        if result.one().protected is not True:
+            raise RuntimeError("Forced RLS requires protected tables and a non-owner runtime role")
+    else:
+        connection.execute(_SET_CONTEXT, params)
 
 
 @event.listens_for(ContextSession, "after_begin")
@@ -72,11 +100,11 @@ def set_database_context(
     tenant_id: object | None = None,
 ) -> None:
     """Store RLS identity on a session and apply it to the current transaction."""
-    session.info[RLS_USER_INFO_KEY] = str(user_id)
-    if tenant_id is None:
-        session.info.pop(RLS_TENANT_INFO_KEY, None)
-    else:
-        session.info[RLS_TENANT_INFO_KEY] = str(tenant_id)
+    identity = (str(user_id), None if tenant_id is None else str(tenant_id))
+    previous = (session.info.get(RLS_USER_INFO_KEY), session.info.get(RLS_TENANT_INFO_KEY))
+    if previous != identity and (session.identity_map or session.new or session.deleted):
+        raise RuntimeError("Use a fresh session when changing database identity")
+    session.info[RLS_USER_INFO_KEY], session.info[RLS_TENANT_INFO_KEY] = identity
 
     if session.in_transaction():
         connection = session.connection()
@@ -123,6 +151,8 @@ _cache = _EngineCache()
 
 
 def _resolve_database_url() -> str:
+    if url := os.environ.get("DATABASE_URL"):
+        return url
     raw_config = load_config_data()
     database_config = raw_config.get("database") or {}
     return database_config.get("url") or DEFAULT_DATABASE_URL

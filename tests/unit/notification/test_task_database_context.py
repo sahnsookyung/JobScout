@@ -61,9 +61,7 @@ def test_task_uses_message_tenant_and_does_not_inherit_previous_identity(
 
     def capture_context(notification_id: str, data: Dict[str, Any]) -> str:
         connection = Mock()
-        connection.execute.side_effect = lambda _sql, params: settings.update(
-            {params["name"]: params["value"]}
-        )
+        connection.execute.side_effect = lambda _sql, params: settings.update(params)
         with ContextSession() as session:
             _apply_database_context(connection, session)
         return notification_id
@@ -74,5 +72,5 @@ def test_task_uses_message_tenant_and_does_not_inherit_previous_identity(
             "channel_type": "discord", "user_id": "notification-owner",
             "metadata": metadata,
         })
-    assert settings["jobscout.user_id"] == "notification-owner"
-    assert settings["jobscout.tenant_id"] == (metadata or {}).get("tenant_id", "")
+    assert settings["user_id"] == "notification-owner"
+    assert settings["tenant_id"] == (metadata or {}).get("tenant_id", "")
