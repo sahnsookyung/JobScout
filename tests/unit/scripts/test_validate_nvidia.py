@@ -123,6 +123,23 @@ def test_nvidia_unconfigured(nvidia_config: MagicMock) -> None:
     nvidia_config.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("model", "options"),
+    [("nvidia/nemotron-3.5-super-vl-120b-a12b", {"enable_thinking": False}), ("vendor/next", None)],
+)
+def test_resume_candidate_uses_interactive_settings(
+    nvidia_config: MagicMock, model: str, options: dict[str, bool] | None,
+) -> None:
+    nvidia_config.return_value = httpx.Response(
+        200, request=httpx.Request("POST", NVIDIA_OPENAI_COMPATIBLE_BASE_URL),
+        json={"choices": [{"message": {"role": "assistant", "content": '{"supported_skill":"Go"}'}}]},
+    )
+    assert nvidia.validate_candidate(model, "resume")["status"] == "pass"
+    request = nvidia_config.call_args.args[0]
+    assert json.loads(request.content).get("chat_template_kwargs") == options
+    assert request.extensions["timeout"]["read"] == 20
+
+
 def test_resume_nvidia_candidate(nvidia_config: MagicMock) -> None:
     nvidia_config.return_value = httpx.Response(
         200, request=httpx.Request("POST", NVIDIA_OPENAI_COMPATIBLE_BASE_URL),

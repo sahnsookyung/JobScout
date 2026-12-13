@@ -18,6 +18,7 @@ from core.llm.provider_factory import (
     build_llm_provider,
     runtime_llm_config_from_match_judge,
 )
+from core.resume_variants.llm_generator import resume_request_settings
 
 Task = Literal["review", "extraction", "resume"]
 _PROBES = {
@@ -79,10 +80,15 @@ def _request_nvidia_json(runtime: RuntimeLLMConfig, task: Task) -> bool:
     }
     system = "Return only the requested JSON object. Preserve skill spelling."
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
-    provider = build_llm_provider(runtime.model_copy(update={
+    options: dict[str, int | bool | None] = {
         "max_output_tokens": min(runtime.max_output_tokens or 512, 512),
         "retry_max_attempts": 1,
-    }))
+    }
+    # Apply this after candidate substitution so overrides use their own model's settings.
+    if task == "resume":
+        timeout, thinking = resume_request_settings(runtime.model, runtime.timeout_seconds)
+        options.update(timeout_seconds=timeout, enable_thinking=thinking)
+    provider = build_llm_provider(runtime.model_copy(update=options))
     try:
         provider.client.max_retries = 0
         if runtime.structured_output_mode == "json_object":

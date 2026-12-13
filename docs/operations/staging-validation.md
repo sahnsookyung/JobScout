@@ -67,6 +67,23 @@ model. The normal settings are `NVIDIA_MODEL`, `NVIDIA_EXTRACTION_MODEL`,
 `NVIDIA_EXTRACTION_FALLBACK_MODELS`, and `RESUME_GENERATION_MODEL`. An explicitly
 configured review model takes precedence over the default.
 
+### Check a full NVIDIA résumé
+
+The opt-in test below sends a synthetic application through the configured
+NVIDIA résumé generator. It uses the full output schema and token limit,
+so it consumes more quota than the small probe. Set `NVIDIA_API_KEY` and use
+Docker or isolated `TEST_DATABASE_URL` and `TEST_REDIS_URL` services.
+
+```sh
+JOBSCOUT_LIVE_NVIDIA_RESUME=1 rtk proxy uv run --frozen python -m pytest -q -rs tests/integration/integration_test_nvidia_resume.py
+```
+
+Check for a pass. A skip means the live check did not run. The test requires
+a fresh AI draft within 30 seconds, validates its evidence after reading it
+back from PostgreSQL, and checks Markdown, HTML and Word exports. A fallback
+draft fails this check. To evaluate another hosted model, set
+`RESUME_GENERATION_MODEL` for the test process.
+
 ## Validate upstream services
 
 | Check | Command and conditions |
