@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from core.llm_evaluation import (
     MatchLlmEvaluationService,
     evaluation_match_link_clause,
+    evaluation_queue_metadata,
     normalize_llm_score,
     score_quality_metadata,
 )
@@ -1170,9 +1171,7 @@ class MatchService:
         analysis = getattr(evaluation, "analysis", None)
         if not isinstance(analysis, dict):
             analysis = {}
-        queue_metadata = analysis.get("queue")
-        if not isinstance(queue_metadata, dict):
-            queue_metadata = {}
+        queue_metadata = evaluation_queue_metadata(evaluation)
         retry_after_seconds = queue_metadata.get("retry_after_seconds")
         try:
             retry_after_seconds = (

@@ -1731,8 +1731,6 @@ class MatchLlmEvaluationService:
         truncation: dict[str, Any] | None = None,
     ) -> None:
         lifecycle_metadata = self._lifecycle_metadata(evaluation.analysis)
-        for key in ("retry_after_seconds", "next_retry_at", "provider_status_message"):
-            lifecycle_metadata.get("queue", {}).pop(key, None)
         queue_metadata = lifecycle_metadata.get("queue", {})
         for field in ("next_retry_at", "retry_after_seconds", "provider_status_message"):
             queue_metadata.pop(field, None)
@@ -1755,6 +1753,8 @@ class MatchLlmEvaluationService:
             )
             parsed = MatchEvaluationResponse.model_validate(raw)
             evaluation.status = LLM_EVALUATION_SUCCEEDED
+            if queue_metadata:
+                queue_metadata["queue_state"] = evaluation.status
             success_metadata = self._provider_success_metadata(provider)
             if success_metadata:
                 evaluation.provider = success_metadata["provider"]
@@ -1786,6 +1786,8 @@ class MatchLlmEvaluationService:
                 self._provider_error_code(exc),
             )
             evaluation.status = LLM_EVALUATION_FAILED
+            if queue_metadata:
+                queue_metadata["queue_state"] = evaluation.status
             evaluation.llm_score = None
             evaluation.confidence = None
             evaluation.verdict = None
@@ -2191,6 +2193,22 @@ class MatchLlmEvaluationService:
             return None
 
 
+def evaluation_queue_metadata(evaluation: LlmMatchEvaluation) -> dict[str, Any]:
+    """Reconcile the last enqueue snapshot with the worker's current status."""
+    analysis = getattr(evaluation, "analysis", None)
+    queue = analysis.get("queue") if isinstance(analysis, dict) else None
+    if not isinstance(queue, dict) or not queue:
+        return {}
+    metadata = dict(queue)
+    if evaluation.status in {LLM_EVALUATION_RUNNING, LLM_EVALUATION_SUCCEEDED}:
+        metadata["queue_state"] = evaluation.status
+        for key in ("next_retry_at", "retry_after_seconds", "provider_status_message"):
+            metadata.pop(key, None)
+    elif evaluation.status == LLM_EVALUATION_FAILED and not evaluation.retryable:
+        metadata["queue_state"] = evaluation.status
+    return metadata
+
+
 def evaluation_public_dict(evaluation: LlmMatchEvaluation) -> dict[str, Any]:
     def _iso(value):
         return value.isoformat() if value is not None else None
@@ -2225,9 +2243,9 @@ def evaluation_public_dict(evaluation: LlmMatchEvaluation) -> dict[str, Any]:
     if not isinstance(analysis, dict):
         analysis = {}
     public_analysis = dict(analysis)
-    queue_metadata = analysis.get("queue")
-    if not isinstance(queue_metadata, dict):
-        queue_metadata = {}
+    queue_metadata = evaluation_queue_metadata(evaluation)
+    if "queue" in public_analysis:
+        public_analysis["queue"] = queue_metadata
     effectiveness = getattr(evaluation, "llm_effectiveness", None)
     if not isinstance(effectiveness, dict):
         effectiveness = {}

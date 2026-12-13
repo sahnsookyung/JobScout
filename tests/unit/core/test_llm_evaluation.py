@@ -688,6 +688,42 @@ def test_public_serialization_orders_stored_requirement_verdicts_by_requirement_
     ] == ["req_1", "req_2", "req_10", "custom"]
 
 
+def test_worker_records_completion_in_existing_queue_metadata() -> None:
+    service = MatchLlmEvaluationService(Mock(), config=_config(), llm_provider=_CapturingProvider())
+    evaluation = _evaluation(status=LLM_EVALUATION_PENDING)
+    evaluation.analysis = {"queue": {"queue_state": "queued", "queue_job_id": "review-1"}}
+
+    service._run_provider(evaluation, {})
+
+    assert evaluation.status == LLM_EVALUATION_SUCCEEDED
+    assert evaluation.analysis["queue"] == {"queue_state": "succeeded", "queue_job_id": "review-1"}
+
+
+@pytest.mark.parametrize("status", [LLM_EVALUATION_RUNNING, LLM_EVALUATION_SUCCEEDED])
+def test_review_and_match_views_reconcile_old_queue_snapshot(status: str) -> None:
+    from web.backend.services.match_service import MatchService
+
+    evaluation = _evaluation(status=status)
+    snapshot = {
+        "queue_state": "queued",
+        "queue_job_id": "review-1",
+        "retry_after_seconds": 120,
+        "next_retry_at": "2026-07-06T12:00:00+00:00",
+        "provider_status_message": "Provider temporarily paused.",
+    }
+    evaluation.analysis = {"queue": snapshot.copy()}
+
+    public = evaluation_public_dict(evaluation)
+    match = MatchService._llm_marker_fields(evaluation)
+
+    assert public["queue_state"] == match["llm_queue_state"] == status
+    assert public["analysis"]["queue"] == {"queue_state": status, "queue_job_id": "review-1"}
+    for field in ("retry_after_seconds", "next_retry_at", "provider_status_message"):
+        assert public[field] is None
+        assert match[f"llm_{field}"] is None
+    assert evaluation.analysis["queue"] == snapshot
+
+
 def test_public_serialization_includes_lifecycle_fields_without_raw_queue_payloads():
     evaluation = _evaluation(status=LLM_EVALUATION_FAILED)
     evaluation.retryable = True
