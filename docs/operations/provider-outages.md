@@ -1,5 +1,9 @@
 # Handling scraper and model outages
 
+Use the [staging validation guide](staging-validation.md) to discover and test
+NVIDIA replacements, sample a source, check Discord delivery, run the Docker
+suite or verify two hosted accounts.
+
 ## Triage
 
 | Symptom | What to check | Recovery |
