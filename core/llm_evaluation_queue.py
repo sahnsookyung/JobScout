@@ -20,6 +20,7 @@ from core.config_loader import load_config
 from core.llm.nvidia_monitor import monitor_nvidia_catalog
 from core.llm_evaluation import MatchLlmEvaluationService, evaluation_identity_clause
 from core.public_concurrency import PublicTaskAlreadyRunning, PublicTaskCapacityExceeded
+from database.context_signing import database_context_signing_enabled
 from database.database import SessionLocal, worker_database_context
 from database.models import (
     LLM_EVALUATION_FAILED,
@@ -1009,6 +1010,12 @@ def enqueue_stale_or_retryable_evaluations(
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(minutes=stale_after_minutes)
     queue = _queue()
+    worker_scan = (
+        database_context_signing_enabled()
+        and os.getenv("JOBSCOUT_SERVICE_NAME") == "llm_evaluation_worker"
+        and enqueue_reason != "operator_retry"
+    )
+    cursor: str | None = None
     retryable = and_(
         LlmMatchEvaluation.status == LLM_EVALUATION_FAILED,
         LlmMatchEvaluation.retryable.is_(True),
@@ -1018,6 +1025,8 @@ def enqueue_stale_or_retryable_evaluations(
         retryable = and_(retryable, func.coalesce(state, "") != "retry_exhausted")
     enqueued = 0
     page_size = max(int(limit), 1)
+    if worker_scan:
+        page_size = min(page_size, 500)
     page_count = max(int(max_pages), 1)
     last_created_at: datetime | None = None
     last_id: Any | None = None
@@ -1025,41 +1034,53 @@ def enqueue_stale_or_retryable_evaluations(
     for _page in range(page_count):
         db = SessionLocal()
         try:
-            stmt = (
-                select(LlmMatchEvaluation)
-                .options(load_only(
-                    LlmMatchEvaluation.id, LlmMatchEvaluation.created_at,
-                    LlmMatchEvaluation.owner_id, LlmMatchEvaluation.tenant_id,
-                ))
-                .where(
-                    LlmMatchEvaluation.deleted_at.is_(None),
-                    _retry_window_open(now),
-                    or_(
-                        LlmMatchEvaluation.status == LLM_EVALUATION_PENDING,
-                        and_(
-                            LlmMatchEvaluation.status == LLM_EVALUATION_RUNNING,
-                            or_(
-                                LlmMatchEvaluation.started_at.is_(None),
-                                LlmMatchEvaluation.started_at <= cutoff,
-                            ),
-                        ),
-                        retryable,
+            if worker_scan:
+                # An unscoped worker sees no private rows under forced RLS.
+                # The hosted worker-only function returns identifiers, never payloads.
+                evaluations = db.execute(
+                    text(
+                        "SELECT evaluation_id AS id, owner_id, tenant_id, created_at, cursor_value "
+                        "FROM public.jobscout_worker_llm_recovery_candidates("
+                        ":cutoff, :page_size, :cursor) ORDER BY cursor_value"
                     ),
-                )
-                .order_by(LlmMatchEvaluation.created_at.asc(), LlmMatchEvaluation.id.asc())
-                .limit(page_size)
-            )
-            if last_created_at is not None:
-                stmt = stmt.where(
-                    or_(
-                        LlmMatchEvaluation.created_at > last_created_at,
-                        and_(
-                            LlmMatchEvaluation.created_at == last_created_at,
-                            LlmMatchEvaluation.id > last_id,
+                    {"cutoff": cutoff, "page_size": page_size, "cursor": cursor},
+                ).all()
+            else:
+                stmt = (
+                    select(LlmMatchEvaluation)
+                    .options(load_only(
+                        LlmMatchEvaluation.id, LlmMatchEvaluation.created_at,
+                        LlmMatchEvaluation.owner_id, LlmMatchEvaluation.tenant_id,
+                    ))
+                    .where(
+                        LlmMatchEvaluation.deleted_at.is_(None),
+                        _retry_window_open(now),
+                        or_(
+                            LlmMatchEvaluation.status == LLM_EVALUATION_PENDING,
+                            and_(
+                                LlmMatchEvaluation.status == LLM_EVALUATION_RUNNING,
+                                or_(
+                                    LlmMatchEvaluation.started_at.is_(None),
+                                    LlmMatchEvaluation.started_at <= cutoff,
+                                ),
+                            ),
+                            retryable,
                         ),
                     )
+                    .order_by(LlmMatchEvaluation.created_at.asc(), LlmMatchEvaluation.id.asc())
+                    .limit(page_size)
                 )
-            evaluations = list(db.execute(stmt).scalars().all())
+                if last_created_at is not None:
+                    stmt = stmt.where(
+                        or_(
+                            LlmMatchEvaluation.created_at > last_created_at,
+                            and_(
+                                LlmMatchEvaluation.created_at == last_created_at,
+                                LlmMatchEvaluation.id > last_id,
+                            ),
+                        )
+                    )
+                evaluations = list(db.execute(stmt).scalars().all())
         finally:
             db.close()
 
@@ -1081,6 +1102,8 @@ def enqueue_stale_or_retryable_evaluations(
             if job_id is not None:
                 enqueued += 1
         last = evaluations[-1]
+        if worker_scan:
+            cursor = last.cursor_value
         last_created_at = getattr(last, "created_at", None)
         last_id = getattr(last, "id", None)
         if len(evaluations) < page_size or last_created_at is None or last_id is None:

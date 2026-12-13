@@ -934,6 +934,45 @@ def test_enqueue_stale_or_retryable_evaluations_paginates_large_backlog():
     db1.close.assert_called_once_with()
     db2.close.assert_called_once_with()
 
+def test_signed_worker_sweep_pages_identifiers_and_preserves_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JOBSCOUT_CLOUD_ACTIVATE_RLS", "true")
+    monkeypatch.setenv("JOBSCOUT_SERVICE_NAME", "llm_evaluation_worker")
+    rows = [
+        SimpleNamespace(id=uuid.uuid4(), owner_id=uuid.uuid4(), tenant_id=uuid.uuid4(),
+                        created_at=datetime.now(timezone.utc), cursor_value=str(i))
+        for i in range(2)
+    ]
+    session = Mock()
+    session.execute.return_value.all.side_effect = [[rows[0]], [rows[1]], []]
+    with (
+        patch.object(llm_evaluation_queue, "SessionLocal", return_value=session),
+        patch.object(llm_evaluation_queue, "_queue"),
+        patch.object(llm_evaluation_queue, "enqueue_llm_evaluation") as enqueue,
+    ):
+        assert llm_evaluation_queue.enqueue_stale_or_retryable_evaluations(limit=1, max_pages=3) == 2
+    calls = session.execute.call_args_list
+    assert all("public.jobscout_worker_llm_recovery_candidates" in str(c.args[0]) for c in calls)
+    assert [c.args[1]["cursor"] for c in calls] == [None, "0", "1"]
+    for call, row in zip(enqueue.call_args_list, rows, strict=True):
+        assert call.args == (row.id,)
+        assert call.kwargs["owner_id"] == row.owner_id
+        assert call.kwargs["tenant_id"] == row.tenant_id
+        assert call.kwargs["skip_existing"] is True
+
+
+def test_signed_web_sweep_never_uses_worker_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JOBSCOUT_CLOUD_ACTIVATE_RLS", "true")
+    monkeypatch.setenv("JOBSCOUT_SERVICE_NAME", "app")
+    session = Mock()
+    session.execute.return_value.scalars.return_value.all.return_value = []
+    with (
+        patch.object(llm_evaluation_queue, "SessionLocal", return_value=session),
+        patch.object(llm_evaluation_queue, "_queue"),
+    ):
+        assert llm_evaluation_queue.enqueue_stale_or_retryable_evaluations() == 0
+    assert "jobscout_worker" not in str(session.execute.call_args.args[0])
+
+
 def test_schedule_recovery_sweep_reuses_active_job():
     queue = _FakeQueue(existing=_ExistingJob("scheduled"))
     queue.connection = MagicMock()
