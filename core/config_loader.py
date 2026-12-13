@@ -27,7 +27,7 @@ _VENDOR_HOSTS = {
 _HOST_PROVIDERS = {host: provider for provider, host in _VENDOR_HOSTS.items()}
 _VENDOR_KEY_PROVIDERS = {f"{provider.upper()}_API_KEY": provider for provider in _VENDOR_HOSTS}
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
-NVIDIA_RESUME_GENERATION_MODEL = "mistralai/mistral-medium-3.5-128b"
+NVIDIA_RESUME_GENERATION_MODEL = "mistralai/mistral-large-4-1t-a52b"
 NVIDIA_MAX_OUTPUT_TOKENS = 32_768
 NVIDIA_RESUME_MAX_OUTPUT_TOKENS = NVIDIA_MAX_OUTPUT_TOKENS
 DEFAULT_LLM_MAX_OUTPUT_TOKENS = 4_096
@@ -107,7 +107,7 @@ class JobExtractionRoutingConfig(BaseModel):
     """Opt-in NVIDIA-first routing for public job descriptions only."""
 
     enabled: bool = False
-    nvidia_model: str = Field(default="nvidia/nemotron-3-super-120b-a12b", min_length=1, max_length=200)
+    nvidia_model: str = Field(default="nvidia/nemotron-3.5-super-vl-120b-a12b", min_length=1, max_length=200)
     nvidia_fallback_models: List[str] = Field(default_factory=list, max_length=2)
     nvidia_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
     timeout_seconds: int = Field(default=60, ge=1, le=120)

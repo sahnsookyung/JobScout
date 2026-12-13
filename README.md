@@ -216,7 +216,8 @@ Important local environment values:
 | `ETL_LLM_EXTRACTION_BASE_URL`, `ETL_LLM_EXTRACTION_MODEL`, `ETL_LLM_EXTRACTION_API_KEY` | Optional override | Configure an external OpenAI-compatible extraction model instead of local Ollama. |
 | `ETL_EMBEDDING_BASE_URL`, `ETL_EMBEDDING_MODEL`, `ETL_EMBEDDING_API_KEY` | Optional override | Configure a separate OpenAI-compatible embedding endpoint. Set the URL, model, and key together. |
 | `NVIDIA_API_KEY` | Optional | Enables NVIDIA NIM resume tailoring when `RESUME_GENERATION_ENABLED=true`; otherwise resume generation uses the complete deterministic composer. |
-| `RESUME_GENERATION_MODEL` | Optional | Defaults to `mistralai/mistral-medium-3.5-128b`. |
+| `RESUME_GENERATION_MODEL` | Optional | Defaults to [Mistral Large 4](https://build.nvidia.com/mistralai/mistral-large-4-1t-a52b) (`mistralai/mistral-large-4-1t-a52b`). |
+| `NVIDIA_EXTRACTION_MODEL` | Optional | Defaults to [Nemotron 3.5 Super VL](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b) (`nvidia/nemotron-3.5-super-vl-120b-a12b`) when `JOB_EXTRACTION_NVIDIA_FIRST=true`. |
 | `CEREBRAS_API_KEY` or another configured judge key | Optional | Enables the independent match-level LLM judge when that feature is enabled. |
 | `HF_TOKEN` | Optional | Needed only if the configured Hugging Face reranker repository requires authentication. |
 

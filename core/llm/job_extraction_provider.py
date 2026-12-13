@@ -99,8 +99,8 @@ def build_job_extraction_provider(config: LlmConfig, default_provider: LLMProvid
     for model in models:
         nvidia = build_llm_provider(RuntimeLLMConfig(
             base_url=NVIDIA_OPENAI_COMPATIBLE_BASE_URL, api_key=routing.nvidia_api_key,
-            # Nemotron's model card recommends this sampling even with reasoning disabled:
-            # https://build.nvidia.com/nvidia/nemotron-3-super-120b-a12b/modelcard
+            # Sampling settings follow the hosted Nemotron 3.5 Super VL example.
+            # https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b
             model=model, temperature=1.0, top_p=0.95,
             structured_output_mode="json_schema",
             timeout_seconds=routing.timeout_seconds, max_output_tokens=routing.max_output_tokens,

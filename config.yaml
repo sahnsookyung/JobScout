@@ -241,7 +241,7 @@ matching:
       provider: "nvidia"
       base_url: "https://integrate.api.nvidia.com/v1"
       api_key_env: "NVIDIA_API_KEY"
-      model: "mistralai/mistral-medium-3.5-128b"
+      model: "mistralai/mistral-large-4-1t-a52b"
       temperature: 0.1
       structured_output_mode: "json_schema"
       timeout_seconds: 60

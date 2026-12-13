@@ -7,8 +7,9 @@ structured requests keep their existing provider routing, with an explicit 4096
 output-token cap. Job-specific resume tailoring is a separate NVIDIA route with a
 32768 output-token cap. The embedding model and batch API are unchanged.
 
-The personal evaluation deployment uses `nvidia/nemotron-3-super-120b-a12b`,
-JSON Schema output, and disabled reasoning. The job-specific prompt matches the
+The NVIDIA route defaults to [Nemotron 3.5 Super VL](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b)
+(`nvidia/nemotron-3.5-super-vl-120b-a12b`) with JSON Schema output and reasoning
+disabled. The job-specific prompt matches the
 actual JobExtraction schema. All results must pass that schema before import.
 
 ## Credentials and controls
@@ -25,7 +26,7 @@ the account's limit requires it. Timeout and output bounds are configurable thro
 `JOB_EXTRACTION_PROVIDER_TIMEOUT_SECONDS`, `JOB_EXTRACTION_MAX_OUTPUT_TOKENS`, and
 `JOB_EXTRACTION_FALLBACK_MAX_OUTPUT_TOKENS`. Generic ETL and resume parsing use
 the separate `ETL_LLM_EXTRACTION_MAX_OUTPUT_TOKENS` cap (4096 by default).
-The 32768 NVIDIA ceiling matches the hosted [Nemotron Super API limit](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-super-120b-a12b-infer).
+The 32768 ceiling is JobScout's configured output limit for NVIDIA extraction.
 The smaller fallback default also limits its token-per-minute reservation on
 Cerebras; its [rate limits vary by account tier](https://inference-docs.cerebras.ai/support/rate-limits).
 
