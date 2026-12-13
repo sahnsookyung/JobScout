@@ -28,8 +28,8 @@ from ..models.responses import (
     PipelineRunOperationResponse,
     PipelineRunsResponse,
 )
-from ..services.pipeline_run_ops_service import pipeline_run_ops_service
-from ..services.pipeline_run_service import pipeline_run_read_service
+from ..services.pipeline_run_ops_service import PipelineQueueUnavailable, pipeline_run_ops_service
+from ..services.pipeline_run_service import _latest_failed_or_retryable_stage, pipeline_run_read_service
 from ..services.cursors import CursorDecodeError
 
 router = APIRouter(prefix="/api/pipeline-runs", tags=["pipeline-runs"])
@@ -42,6 +42,7 @@ VALID_RUN_TYPES = {
     "stage",
     "pipeline",
     "match",
+    "matching",
     "resume_upload",
     "repair",
     "scrape",
@@ -50,10 +51,25 @@ VALID_PAGE_MODES = {"offset", "cursor"}
 VALID_RUN_VIEWS = {"compact", "detail"}
 
 
-def _pipeline_run_for_view(run: PipelineRunSummary, view: str) -> PipelineRunSummary:
-    if view != "compact":
-        return run
-    return run.model_copy(update={"metadata": {}, "stages": []})
+def _can_process_global_jobs(user: object, tenant_context: TenantContext) -> bool:
+    if tenant_context.tenant_id is not None:
+        return False
+    try:
+        require_platform_admin(user)
+    except HTTPException:
+        return False
+    return True
+
+
+def _pipeline_run_for_view(
+    run: PipelineRunSummary, view: str, *, allow_batch: bool = False,
+) -> PipelineRunSummary:
+    updates = {}
+    if not allow_batch and _latest_failed_or_retryable_stage(run) in {"embedding", "extraction"}:
+        updates["allowed_actions"] = [a for a in run.allowed_actions if a not in {"retry", "requeue"}]
+    if view == "compact":
+        updates.update(metadata={}, stages=[])
+    return run.model_copy(update=updates) if updates else run
 
 
 @router.get(
@@ -121,6 +137,7 @@ def get_pipeline_runs(
         runs, total, next_cursor, has_more, page_mode, response_offset = result
         if page_mode == "offset":
             has_more = response_offset + len(runs) < total
+    allow_batch = _can_process_global_jobs(user, tenant_context)
     return PipelineRunsResponse(
         success=True,
         count=len(runs),
@@ -131,7 +148,7 @@ def get_pipeline_runs(
         page_mode=page_mode,
         view=view,
         next_cursor=next_cursor,
-        runs=[_pipeline_run_for_view(run, view) for run in runs],
+        runs=[_pipeline_run_for_view(run, view, allow_batch=allow_batch) for run in runs],
     )
 
 @router.get(
@@ -292,7 +309,12 @@ def requeue_pipeline_run(
             owner_id=user.id,
             tenant_id=tenant_context.tenant_id,
             run_id=run_id,
+            allow_batch=_can_process_global_jobs(user, tenant_context),
         )
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Global job processing requires a platform administrator.") from None
+    except PipelineQueueUnavailable:
+        raise HTTPException(status_code=503, detail="Pipeline queue unavailable.") from None
     except LookupError:
         raise HTTPException(status_code=404, detail="Pipeline run not found") from None
     except ValueError as exc:
@@ -333,7 +355,12 @@ def retry_pipeline_run(
             owner_id=user.id,
             tenant_id=tenant_context.tenant_id,
             run_id=run_id,
+            allow_batch=_can_process_global_jobs(user, tenant_context),
         )
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Global job processing requires a platform administrator.") from None
+    except PipelineQueueUnavailable:
+        raise HTTPException(status_code=503, detail="Pipeline queue unavailable.") from None
     except LookupError:
         raise HTTPException(status_code=404, detail="Pipeline run not found") from None
     except ValueError as exc:
@@ -374,4 +401,7 @@ def get_pipeline_run(
     )
     if run is None:
         raise HTTPException(status_code=404, detail="Pipeline run not found")
-    return PipelineRunDetailResponse(success=True, run=run)
+    return PipelineRunDetailResponse(
+        success=True,
+        run=_pipeline_run_for_view(run, "detail", allow_batch=_can_process_global_jobs(user, tenant_context)),
+    )

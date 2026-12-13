@@ -99,7 +99,8 @@ def test_pipeline_run_summary_includes_stages_and_allowed_actions():
 
     assert summary.task_id == "task-1"
     assert summary.metadata["upload_id"] == "upload-1"
-    assert summary.stages[0].metadata == {"stage_meta": True}
+    assert summary.stages[0].metadata == {}
+    assert summary.last_error == summary.stages[0].last_error == "Pipeline processing failed."
     assert summary.allowed_actions == ["retry", "requeue"]
 
 
@@ -130,7 +131,7 @@ def test_allowed_actions_retry_without_requeue_for_non_requeueable_stage():
         stages=[_stage(stage="custom", retry_eligible=True)],
     )
 
-    assert pipeline_run_allowed_actions(failed) == ["retry"]
+    assert pipeline_run_allowed_actions(failed) == []
 
 
 def test_list_runs_offset_mode_returns_summaries_and_total():

@@ -16,6 +16,31 @@ from web.backend.models.responses import PipelineRunStageSummary, PipelineRunSum
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 REQUEUEABLE_STAGES = {"extraction", "embedding", "matching"}
 
+def _public_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Expose operational identifiers, never raw worker payloads or provider errors."""
+    source = metadata or {}
+    safe = {
+        key: source[key]
+        for key in (
+            "step", "phase", "task_type", "upload_id", "parent_task_id",
+            "operator_action", "source_pipeline_run_id", "source_task_id",
+            "runtime_cancel_requested", "stale_due_to_newer_upload",
+        )
+        if isinstance(source.get(key), (str, bool))
+    }
+    if source.get("runtime_cancel_error"):
+        safe["runtime_cancel_error"] = "Cancellation signal unavailable."
+    return safe
+
+
+def _public_run_error(error: str | None) -> str | None:
+    if not error:
+        return None
+    if error in {"matching_failed", "scoring_failed", "saving_failed", "notification_failed", "enqueue_failed"}:
+        return error
+    return "Pipeline processing failed."
+
+
 
 def _isoformat(value: Any) -> str | None:
     return value.isoformat() if value is not None else None
@@ -33,10 +58,10 @@ def pipeline_run_stage_summary(stage: PipelineRunStage) -> PipelineRunStageSumma
         skipped_count=int(stage.skipped_count or 0),
         retry_count=int(stage.retry_count or 0),
         retry_eligible=bool(stage.retry_eligible),
-        last_error=stage.last_error,
+        last_error=_public_run_error(stage.last_error),
         started_at=_isoformat(stage.started_at),
         completed_at=_isoformat(stage.completed_at),
-        metadata=stage.metadata_json or {},
+        metadata=_public_metadata(stage.metadata_json),
     )
 
 
@@ -53,7 +78,7 @@ def pipeline_run_summary(run: PipelineRun) -> PipelineRunSummary:
         failed_count=int(run.failed_count or 0),
         skipped_count=int(run.skipped_count or 0),
         retry_eligible=bool(run.retry_eligible),
-        last_error=run.last_error,
+        last_error=_public_run_error(run.last_error),
         owner_id=str(run.owner_id) if run.owner_id else None,
         tenant_id=str(run.tenant_id) if run.tenant_id else None,
         resume_fingerprint=run.resume_fingerprint,
@@ -62,7 +87,7 @@ def pipeline_run_summary(run: PipelineRun) -> PipelineRunSummary:
         heartbeat_at=_isoformat(run.heartbeat_at),
         created_at=_isoformat(run.created_at),
         updated_at=_isoformat(run.updated_at),
-        metadata=run.metadata_json or {},
+        metadata=_public_metadata(run.metadata_json),
         stages=[pipeline_run_stage_summary(stage) for stage in list(run.stages or [])],
         allowed_actions=pipeline_run_allowed_actions(run),
     )
@@ -79,10 +104,12 @@ def pipeline_run_allowed_actions(run: PipelineRun) -> list[str]:
     if run.status in {"pending", "running"}:
         actions.append("cancel")
     target_stage = _latest_failed_or_retryable_stage(run)
-    if run.retry_eligible and run.status in TERMINAL_STATUSES:
-        actions.append("retry")
-    if run.retry_eligible and target_stage in REQUEUEABLE_STAGES:
-        actions.append("requeue")
+    if (
+        run.retry_eligible and run.status in TERMINAL_STATUSES
+        and target_stage in REQUEUEABLE_STAGES and run.run_type != "resume_upload"
+        and (target_stage != "matching" or run.resume_fingerprint)
+    ):
+        actions.extend(["retry", "requeue"])
     return actions
 
 
@@ -106,7 +133,9 @@ class PipelineRunReadService:
         filters.append(PipelineRun.tenant_id.is_(None) if tenant_id is None else PipelineRun.tenant_id == tenant_id)
         if status != "all":
             filters.append(PipelineRun.status == status)
-        if run_type != "all":
+        if run_type in {"match", "matching"}:
+            filters.append(PipelineRun.run_type.in_(("match", "matching")))
+        elif run_type != "all":
             filters.append(PipelineRun.run_type == run_type)
 
         total = int(db.execute(select(func.count(PipelineRun.id)).where(*filters)).scalar_one() or 0)

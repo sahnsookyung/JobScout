@@ -31,12 +31,59 @@ Usage:
 import asyncio
 import logging
 import threading
-from typing import Optional
+import uuid
+from typing import Any, Optional
 
-from core.redis_streams import read_stream, ack_message, publish_completion
-from database.database import worker_database_context
+from sqlalchemy import select
+
+from core.redis_streams import (
+    STREAM_EMBEDDINGS_BATCH,
+    STREAM_EXTRACTION_BATCH,
+    ack_message,
+    publish_completion,
+    read_stream,
+)
+from database.database import db_session_scope, worker_database_context
+from database.models import PIPELINE_RUN_RUNNING, PipelineRun
+from database.repositories.pipeline_run import PipelineRunRepository
 
 logger = logging.getLogger(__name__)
+
+
+def _manual_batch_retry(
+    stream: str, msg: dict[str, Any], outcome: tuple[bool, dict[str, Any]] | None = None,
+) -> bool:
+    """Check a web retry before execution and finish it without an orchestrator."""
+    stage = {STREAM_EXTRACTION_BATCH: "extraction", STREAM_EMBEDDINGS_BATCH: "embedding"}.get(stream)
+    if not stage or not msg.get("owner_id") or msg.get("tenant_id") is not None:
+        return False
+    with db_session_scope() as db:
+        run = db.scalar(select(PipelineRun).where(
+            PipelineRun.id == uuid.UUID(str(msg["pipeline_run_id"])),
+            PipelineRun.owner_id == uuid.UUID(str(msg["owner_id"])),
+            PipelineRun.tenant_id.is_(None),
+            PipelineRun.task_id == msg["task_id"],
+            PipelineRun.current_stage == stage,
+            PipelineRun.status == PIPELINE_RUN_RUNNING,
+        ).with_for_update())
+        if run is None or (run.metadata_json or {}).get("operator_action") not in {"retry", "requeue"}:
+            return False
+        repo = PipelineRunRepository(db)
+        row = repo.get_stage(run.id, stage)
+        if (
+            row is None or str(row.id) != msg.get("pipeline_stage_id")
+            or row.status != PIPELINE_RUN_RUNNING or row.queued_count != msg.get("limit")
+        ):
+            return False
+        if outcome is not None:
+            success, result = outcome
+            if success and result.get("status") == "completed":
+                repo.complete_stage(run, stage=stage, processed_count=int(result.get("processed") or 0))
+                repo.complete_run(run)
+            else:
+                repo.fail_stage(run, stage=stage, error="batch_failed", retry_eligible=True)
+                repo.fail_run(run, error="batch_failed", retry_eligible=True)
+    return True
 
 
 def validate_message(msg: dict, required_fields: list[str]) -> tuple[bool, str]:
@@ -289,7 +336,18 @@ class StreamConsumerWithCompletion(StreamConsumer):
         )
 
         try:
-            success, result_data = await self._do_process(msg_id, msg)
+            if msg.get("manual_batch_retry") is True:
+                if not await asyncio.to_thread(_manual_batch_retry, self.stream, msg):
+                    raise ValueError("Manual batch retry is invalid or no longer active.")
+                try:
+                    success, result_data = await self._do_process(msg_id, msg)
+                except Exception:
+                    await asyncio.to_thread(_manual_batch_retry, self.stream, msg, (False, {}))
+                    raise
+                if not result_data.get("retry_enqueued"):
+                    await asyncio.to_thread(_manual_batch_retry, self.stream, msg, (success, result_data))
+            else:
+                success, result_data = await self._do_process(msg_id, msg)
 
             # Publish completion
             completion_payload = {

@@ -121,7 +121,7 @@ def test_cancel_run_records_degraded_metadata_when_runtime_cancel_fails():
 
     metadata = summary.metadata
     assert metadata["runtime_cancel_requested"] is False
-    assert metadata["runtime_cancel_error"] == "redis down"
+    assert metadata["runtime_cancel_error"] == "Cancellation signal unavailable."
     db.commit.assert_called_once()
 
 
@@ -129,20 +129,13 @@ def test_requeue_run_enqueues_matching_with_durable_correlation():
     service = PipelineRunOpsService()
     db = Mock()
     source = _run(status=PIPELINE_RUN_FAILED, retry_eligible=True)
+    source.owner_id = uuid.uuid4()
     retry_run = _run(status=PIPELINE_RUN_RUNNING, retry_eligible=False)
     retry_run.id = uuid.uuid4()
     retry_run.task_id = "match-1234-requeue-abcd"
     retry_run.stages = []
-    stage_row = _stage(stage="matching", status=PIPELINE_RUN_RUNNING)
-    stage_row.retry_eligible = False
     repo = Mock()
     repo.create_run.return_value = retry_run
-
-    def start_stage_side_effect(target, **_kwargs):
-        target.stages = [stage_row]
-        return stage_row
-
-    repo.start_stage.side_effect = start_stage_side_effect
 
     with patch.object(service, "get_run_model", return_value=source), patch(
         "web.backend.services.pipeline_run_ops_service.PipelineRunRepository",
@@ -152,9 +145,10 @@ def test_requeue_run_enqueues_matching_with_durable_correlation():
     ) as enqueue_job, patch(
         "web.backend.services.pipeline_run_ops_service.consume_ephemeral_quota",
     ) as consume_quota:
+        enqueue_job.side_effect = lambda *_: db.commit.assert_called_once()
         summary, task_id = service.requeue_run(
             db,
-            owner_id=None,
+            owner_id=source.owner_id,
             tenant_id=None,
             run_id=str(source.id),
         )
@@ -164,10 +158,13 @@ def test_requeue_run_enqueues_matching_with_durable_correlation():
     stream, payload = enqueue_job.call_args.args
     assert stream == "matching:jobs"
     assert payload["resume_fingerprint"] == "resume-fp"
-    assert payload["pipeline_run_id"] == str(retry_run.id)
-    assert payload["pipeline_stage_id"] == str(stage_row.id)
+    assert "pipeline_run_id" not in payload and "pipeline_stage_id" not in payload
+    repo.start_stage.assert_not_called()
+    repo.create_run.assert_called_once()
+    assert repo.create_run.call_args.kwargs["task_id"] == task_id == payload["task_id"]
+    assert repo.create_run.call_args.kwargs["run_type"] == "matching"
     assert summary.id == str(retry_run.id)
-    consume_quota.assert_called_once_with(None, "matching_runs", default_limit=2)
+    consume_quota.assert_called_once_with(source.owner_id, "matching_runs", default_limit=2)
     db.commit.assert_called_once()
 
 
@@ -288,6 +285,7 @@ def test_requeue_run_enqueues_extraction_with_stage_limit():
     service = PipelineRunOpsService()
     db = Mock()
     source = _run(status=PIPELINE_RUN_FAILED, retry_eligible=True, stage="extraction")
+    source.owner_id = uuid.uuid4()
     retry_run = _run(status=PIPELINE_RUN_RUNNING, retry_eligible=False, stage="extraction")
     retry_run.stages = []
     stage_row = _stage(stage="extraction", status=PIPELINE_RUN_RUNNING)
@@ -301,14 +299,18 @@ def test_requeue_run_enqueues_extraction_with_stage_limit():
     ), patch("web.backend.services.pipeline_run_ops_service.enqueue_job") as enqueue_job:
         summary, task_id = service.requeue_run(
             db,
-            owner_id=None,
+            owner_id=source.owner_id,
             tenant_id=None,
             run_id=str(source.id),
+            allow_batch=True,
         )
 
     stream, payload = enqueue_job.call_args.args
     assert stream == "extraction:batch"
     assert payload["limit"] == 7
+    assert payload["manual_batch_retry"] is True
+    assert payload["pipeline_run_id"] == str(retry_run.id)
+    assert payload["pipeline_stage_id"] == str(stage_row.id)
     assert summary.id == str(retry_run.id)
     assert task_id.startswith("match-1234-requeue-")
     db.commit.assert_called_once()
@@ -334,6 +336,7 @@ def test_retry_run_delegates_to_requeue_action():
         tenant_id=None,
         run_id="run-1",
         action="retry",
+        allow_batch=False,
     )
 
 
@@ -361,7 +364,7 @@ def test_llm_queue_status_wraps_success_and_degraded_error():
     assert status["ready"] is False
     assert status["queue"] == "llm_evaluations"
     assert status["queued"] == 0
-    assert status["error"] == "redis unavailable"
+    assert status["error"] == "Evaluation queue status unavailable."
 
 def test_llm_queue_operator_methods_delegate_to_queue_helpers():
     service = PipelineRunOpsService()

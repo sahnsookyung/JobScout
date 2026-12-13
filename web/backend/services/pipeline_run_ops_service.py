@@ -28,7 +28,7 @@ from core.redis_streams import (
     enqueue_job,
     set_task_cancellation_requested,
 )
-from database.models import PipelineRun
+from database.models import PipelineRun, StructuredResume
 from database.repositories.pipeline_run import PipelineRunRepository
 from web.backend.models.responses import PipelineRunSummary
 from web.backend.services.pipeline_run_service import (
@@ -41,6 +41,9 @@ REQUEUE_STAGE_STREAMS = {
     "embedding": STREAM_EMBEDDINGS_BATCH,
     "matching": STREAM_MATCHING,
 }
+
+class PipelineQueueUnavailable(RuntimeError):
+    """A durable retry could not be published to the worker."""
 
 def _tenant_filter(tenant_id: Any):
     return PipelineRun.tenant_id.is_(None) if tenant_id is None else PipelineRun.tenant_id == tenant_id
@@ -76,7 +79,7 @@ class PipelineRunOpsService:
         run_id: str,
     ) -> PipelineRun | None:
         lookup_id = _coerce_run_id(run_id)
-        if lookup_id is None:
+        if lookup_id is None or owner_id is None:
             return None
         return db.execute(
             select(PipelineRun)
@@ -112,8 +115,8 @@ class PipelineRunOpsService:
         try:
             set_task_cancellation_requested(run.task_id, ttl=3600)
             metadata["runtime_cancel_requested"] = True
-        except Exception as exc:
-            metadata["runtime_cancel_error"] = str(exc)
+        except Exception:
+            metadata["runtime_cancel_error"] = "Cancellation signal unavailable."
 
         repo.cancel_run(run, metadata=metadata)
         db.commit()
@@ -127,6 +130,7 @@ class PipelineRunOpsService:
         tenant_id: Any,
         run_id: str,
         action: str = "requeue",
+        allow_batch: bool = False,
     ) -> tuple[PipelineRunSummary, str]:
         source = self.get_run_model(
             db,
@@ -136,26 +140,31 @@ class PipelineRunOpsService:
         )
         if source is None:
             raise LookupError("Pipeline run not found")
-        if action not in pipeline_run_allowed_actions(source):
+        stage = _target_stage(source)
+        if stage == "matching" and not source.resume_fingerprint:
+            raise ValueError("Matching requeue requires a resume fingerprint.")
+        if action not in {"retry", "requeue"} or action not in pipeline_run_allowed_actions(source):
             action_label = "retried" if action == "retry" else "requeued"
             raise ValueError(f"Pipeline run cannot be {action_label} from its current state.")
 
-        stage = _target_stage(source)
         if stage not in REQUEUE_STAGE_STREAMS:
             raise ValueError("Pipeline run does not have a requeueable current stage.")
-        if stage == "matching" and not source.resume_fingerprint:
-            raise ValueError("Matching requeue requires a resume fingerprint.")
 
         if stage == "matching":
+            if db.scalar(select(StructuredResume.id).where(
+                StructuredResume.owner_id == owner_id,
+                StructuredResume.resume_fingerprint == source.resume_fingerprint,
+            )) is None:
+                raise LookupError("Pipeline resume not found")
             consume_ephemeral_quota(owner_id, "matching_runs", default_limit=2)
-        else:
-            consume_ephemeral_quota(owner_id, "resume_uploads", default_limit=3)
+        elif not allow_batch or tenant_id is not None:
+            raise PermissionError("Global job processing requires a platform administrator.")
 
         repo = PipelineRunRepository(db)
-        new_task_id = f"{source.task_id}-{action}-{uuid.uuid4().hex[:8]}"
+        new_task_id = f"{source.task_id[:22]}-{action}-{uuid.uuid4().hex[:16]}"
         retry_run = repo.create_run(
             task_id=new_task_id,
-            run_type=source.run_type,
+            run_type="matching" if stage == "matching" else source.run_type,
             owner_id=source.owner_id,
             tenant_id=source.tenant_id,
             resume_fingerprint=source.resume_fingerprint,
@@ -166,26 +175,35 @@ class PipelineRunOpsService:
                 "source_task_id": source.task_id,
             },
         )
-        stage_row = repo.start_stage(
-            retry_run,
-            stage=stage,
-            queued_count=_stage_limit(source, stage),
-            metadata={"operator_action": action},
-        )
         payload: dict[str, Any] = {
             "task_id": new_task_id,
-            "pipeline_run_id": str(retry_run.id),
-            "pipeline_stage_id": str(stage_row.id),
             "owner_id": str(source.owner_id),
             "tenant_id": str(source.tenant_id) if source.tenant_id else None,
+            "warn_on_no_completion_subscribers": False,
         }
-        if stage in {"extraction", "embedding"}:
-            payload["limit"] = _stage_limit(source, stage)
         if stage == "matching":
+            # A pipeline_run_id tells the matcher to leave durable updates to a
+            # waiting orchestrator. A web retry has no such supervisor.
             payload["resume_fingerprint"] = source.resume_fingerprint
-
-        enqueue_job(REQUEUE_STAGE_STREAMS[stage], payload)
+        else:
+            limit = _stage_limit(source, stage)
+            stage_row = repo.start_stage(
+                retry_run, stage=stage, queued_count=limit, metadata={"operator_action": action},
+            )
+            payload.update(
+                limit=limit, manual_batch_retry=True,
+                pipeline_run_id=str(retry_run.id), pipeline_stage_id=str(stage_row.id),
+            )
+        # Ensure the consumer can see the run before publication.
         db.commit()
+        try:
+            enqueue_job(REQUEUE_STAGE_STREAMS[stage], payload)
+        except Exception as exc:
+            if stage != "matching":
+                repo.fail_stage(retry_run, stage=stage, error="enqueue_failed", retry_eligible=True)
+            repo.fail_run(retry_run, error="enqueue_failed", retry_eligible=True)
+            db.commit()
+            raise PipelineQueueUnavailable("Pipeline queue unavailable.") from exc
         return pipeline_run_summary(retry_run), new_task_id
 
     def retry_run(
@@ -195,6 +213,7 @@ class PipelineRunOpsService:
         owner_id: Any,
         tenant_id: Any,
         run_id: str,
+        allow_batch: bool = False,
     ) -> tuple[PipelineRunSummary, str]:
         return self.requeue_run(
             db,
@@ -202,13 +221,14 @@ class PipelineRunOpsService:
             tenant_id=tenant_id,
             run_id=run_id,
             action="retry",
+            allow_batch=allow_batch,
         )
 
     def llm_queue_status(self) -> dict[str, Any]:
         try:
             status = check_llm_evaluation_queue_readiness()
             return {"success": True, **status}
-        except Exception as exc:
+        except Exception:
             return {
                 "success": False,
                 "ready": False,
@@ -228,7 +248,7 @@ class PipelineRunOpsService:
                 "paused": False,
                 "pause_reason": None,
                 "pause_ttl_seconds": None,
-                "error": str(exc),
+                "error": "Evaluation queue status unavailable.",
             }
 
     def pause_llm_queue(
