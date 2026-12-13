@@ -11,7 +11,7 @@ import requests
 from redis import Redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry as RedisRetry
-from rq import Queue, Retry
+from rq import Queue, Retry, get_current_job
 
 from core.http_retry import parse_retry_after
 
@@ -91,6 +91,14 @@ def report_incident(
         return False
 
 
+def _discord_retry(wait: int) -> Retry:
+    # RQ reapplies the job TTL when scheduling. Keep the queued alert alive
+    # through a long Retry-After plus its normal delivery window.
+    if job := get_current_job():
+        job.ttl = wait + _COOLDOWN_SECONDS
+    return Retry(max=2, interval=wait)
+
+
 def deliver_incident(
     component: str, category: str, source: str, delay: int | None,
 ) -> Retry | None:
@@ -114,7 +122,7 @@ def deliver_incident(
         )
     except requests.RequestException:
         # Do not put token-bearing HTTP exceptions in RQ's failed-job registry.
-        return Retry(max=2, interval=60)
+        return _discord_retry(60)
     if response.status_code == 429:
         try:
             body = response.json()
@@ -122,10 +130,10 @@ def deliver_incident(
             body = None
         wait = _seconds(body.get("retry_after")) if isinstance(body, dict) else None
         wait = wait or _seconds(parse_retry_after(response.headers.get("Retry-After"))) or 60
-        return Retry(max=2, interval=wait)
+        return _discord_retry(wait)
     if response.status_code >= 500:
         wait = _seconds(parse_retry_after(response.headers.get("Retry-After")))
-        return Retry(max=2, interval=max(60, wait or 0))
+        return _discord_retry(max(60, wait or 0))
     if not 200 <= response.status_code < 300:
         raise RuntimeError(f"Discord refused the operator alert (HTTP {response.status_code})")
     return None

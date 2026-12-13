@@ -149,6 +149,18 @@ def test_ops_discord_backoff(
     mock_ops.post.assert_called_once()
 
 
+def test_long_webhook_backoff_does_not_expire_the_scheduled_job(
+    mock_ops: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = SimpleNamespace(ttl=900)
+    monkeypatch.setattr(alerts, "get_current_job", lambda: job)
+    mock_ops.post.return_value.status_code = 429
+    mock_ops.post.return_value.json.return_value = {"retry_after": 1200}
+    retry = alerts.deliver_incident("llm", "timeout", "nvidia", None)
+    assert retry.intervals == [1200]
+    assert job.ttl == 2100
+
+
 def test_ops_retry_transport_error_without_secret(
     mock_ops: SimpleNamespace, caplog: pytest.LogCaptureFixture,
 ) -> None:
