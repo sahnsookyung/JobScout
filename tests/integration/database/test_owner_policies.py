@@ -60,6 +60,39 @@ def _check_catalog_access(
 
 @pytest.mark.db
 @pytest.mark.security
+def test_login_can_select_workspace_without_reusing_cached_rows(
+    test_database: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JOBSCOUT_CLOUD_ACTIVATE_RLS", "false")
+    engine = create_engine(test_database)
+    owner, other, tenant = (uuid.uuid4() for _ in range(3))
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SET LOCAL TIME ZONE 'Asia/Tokyo'")
+            conn.execute(User.__table__.insert(), {"id": owner, "email": f"{owner}@example.test"})
+            with ContextSession(bind=conn, join_transaction_mode="create_savepoint") as db:
+                set_database_context(db, user_id=owner)
+                account = db.get(User, owner)
+                assert db.scalar(text("SHOW TIME ZONE")) == "UTC"
+                assert db.scalar(text("SELECT timezone('UTC', now())::timestamptz = now()"))
+                set_database_context(db, user_id=owner, tenant_id=tenant)
+                assert account not in db
+                assert db.scalar(text("SELECT current_setting('jobscout.tenant_id')")) == str(tenant)
+                scoped = db.get(User, owner)
+                assert scoped is not account
+                with pytest.raises(RuntimeError, match="fresh session"):
+                    set_database_context(db, user_id=other, tenant_id=tenant)
+                scoped.display_name = "In progress"
+                with pytest.raises(RuntimeError, match="fresh session"):
+                    set_database_context(db, user_id=owner)
+                db.rollback()
+                assert conn.scalar(text("SHOW TIME ZONE")) == "Asia/Tokyo"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.db
+@pytest.mark.security
 def test_restricted_role_and_signed_context(test_database: str, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = create_engine(test_database)
     role = "test_runtime_" + uuid.uuid4().hex

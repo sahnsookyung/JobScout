@@ -33,8 +33,11 @@ RLS_TABLES = (
     "pipeline_run_stage", "job_post", "job_post_source", "job_requirement_unit",
     "job_requirement_unit_embedding", "job_offerings_profile", "job_benefit", "tenant",
 )
+# Existing database defaults and provisioning functions produce UTC wall times.
+# Convert those times to timestamptz in UTC even on a non-UTC database host.
 _SET_CONTEXT_SQL = """
-    SELECT pg_catalog.set_config('jobscout.user_id', :user_id, true),
+    SELECT pg_catalog.set_config('TimeZone', 'UTC', true),
+           pg_catalog.set_config('jobscout.user_id', :user_id, true),
            pg_catalog.set_config('jobscout.tenant_id', :tenant_id, true),
            pg_catalog.set_config('jobscout.context_signature', :signature, true)
 """
@@ -64,15 +67,18 @@ class ContextSession(Session):
     """Session carrying transaction-scoped identity for PostgreSQL RLS."""
 
 
-def _apply_database_context(connection: Connection, session: Session) -> None:
+def session_database_identity(session: Session) -> tuple[str | None, str | None]:
+    """Resolve the same trusted account and workspace for SQL and row policies."""
     # An explicit identity is a pair. Never borrow a missing half from the
     # surrounding worker, even when an explicit global tenant is None.
-    if RLS_USER_INFO_KEY in session.info or RLS_TENANT_INFO_KEY in session.info:
-        user_id = session.info.get(RLS_USER_INFO_KEY)
-        tenant_id = session.info.get(RLS_TENANT_INFO_KEY)
-    else:
-        user_id = current_database_user_id()
-        tenant_id = current_database_tenant_id()
+    info = getattr(session, "info", None)
+    if isinstance(info, dict) and (RLS_USER_INFO_KEY in info or RLS_TENANT_INFO_KEY in info):
+        return info.get(RLS_USER_INFO_KEY), info.get(RLS_TENANT_INFO_KEY)
+    return current_database_user_id(), current_database_tenant_id()
+
+
+def _apply_database_context(connection: Connection, session: Session) -> None:
+    user_id, tenant_id = session_database_identity(session)
     params = {
         "user_id": "" if user_id is None else str(user_id),
         "tenant_id": "" if tenant_id is None else str(tenant_id),
@@ -103,8 +109,15 @@ def set_database_context(
     """Store RLS identity on a session and apply it to the current transaction."""
     identity = (str(user_id), None if tenant_id is None else str(tenant_id))
     previous = (session.info.get(RLS_USER_INFO_KEY), session.info.get(RLS_TENANT_INFO_KEY))
-    if previous != identity and (session.identity_map or session.new or session.deleted):
-        raise RuntimeError("Use a fresh session when changing database identity")
+    if previous != identity and isinstance(session, Session):
+        if session.new or session.dirty or session.deleted:
+            raise RuntimeError("Use a fresh session when changing database identity")
+        if session.identity_map:
+            if previous[0] != identity[0]:
+                raise RuntimeError("Use a fresh session when changing database identity")
+            # Authentication loads the account's memberships before it knows
+            # the workspace. Never reuse a cached ORM row across that boundary.
+            session.expunge_all()
     session.info[RLS_USER_INFO_KEY], session.info[RLS_TENANT_INFO_KEY] = identity
 
     if session.in_transaction():
