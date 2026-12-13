@@ -19,6 +19,13 @@ LlmJudgeProviderChainProvider = Literal["openai_compatible", "groq", "cerebras",
 NVIDIA_OPENAI_COMPATIBLE_BASE_URL = "https://integrate.api.nvidia.com/v1"
 GROQ_OPENAI_COMPATIBLE_BASE_URL = "https://api.groq.com/openai/v1"
 CEREBRAS_OPENAI_COMPATIBLE_BASE_URL = "https://api.cerebras.ai/v1"
+_VENDOR_HOSTS = {
+    "nvidia": "integrate.api.nvidia.com",
+    "groq": "api.groq.com",
+    "cerebras": "api.cerebras.ai",
+}
+_HOST_PROVIDERS = {host: provider for provider, host in _VENDOR_HOSTS.items()}
+_VENDOR_KEY_PROVIDERS = {f"{provider.upper()}_API_KEY": provider for provider in _VENDOR_HOSTS}
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 NVIDIA_RESUME_GENERATION_MODEL = "mistralai/mistral-medium-3.5-128b"
 NVIDIA_MAX_OUTPUT_TOKENS = 32_768
@@ -283,13 +290,7 @@ def _env_bool(names: Sequence[str], default: bool) -> bool:
 
 
 def _expected_llm_judge_base_host(provider: str) -> str | None:
-    if provider == "nvidia":
-        return "integrate.api.nvidia.com"
-    if provider == "groq":
-        return "api.groq.com"
-    if provider == "cerebras":
-        return "api.cerebras.ai"
-    return None
+    return _VENDOR_HOSTS.get(provider)
 
 
 def _validate_llm_judge_provider_base_url(
@@ -335,8 +336,6 @@ class LlmJudgeProviderRuntimeConfig(BaseModel):
         del __context
         explicit_max_output_tokens = "max_output_tokens" in self.model_fields_set
         self.name = str(self.name or self.provider).strip().lower() or self.provider
-        if self.api_key_env and not str(self.api_key or "").strip():
-            self.api_key = os.getenv(str(self.api_key_env).strip()) or None
         if self.provider == "nvidia":
             if not str(self.base_url or "").strip():
                 self.base_url = NVIDIA_OPENAI_COMPATIBLE_BASE_URL
@@ -409,6 +408,15 @@ class LlmJudgeProviderRuntimeConfig(BaseModel):
             base_url=self.base_url,
             field_path=f"matching.llm_judge.runtime.providers[{self.name}]",
         )
+        if self.api_key_env and not str(self.api_key or "").strip():
+            key_env = self.api_key_env.strip()
+            if key_provider := _VENDOR_KEY_PROVIDERS.get(key_env):
+                _validate_llm_judge_provider_base_url(
+                    provider=key_provider,
+                    base_url=self.base_url,
+                    field_path=f"matching.llm_judge.runtime.providers[{self.name}]",
+                )
+            self.api_key = os.getenv(key_env) or None
         if int(self.timeout_seconds) <= 0:
             raise ValueError(
                 f"matching.llm_judge.runtime.providers[{self.name}].timeout_seconds must be positive"
@@ -493,11 +501,18 @@ class LlmJudgeRuntimeConfig(BaseModel):
                 self.model = CEREBRAS_DEFAULT_MODEL
             if self.structured_output_mode == "auto":
                 self.structured_output_mode = "json_object"
-        _validate_llm_judge_provider_base_url(
-            provider=self.provider,
-            base_url=self.base_url,
-            field_path="matching.llm_judge.runtime",
-        )
+        # Legacy single-provider overrides select credentials by explicit URL
+        # first. Preserve dedicated proxy endpoints, including local Ollama.
+        if self.base_url:
+            parsed = urlparse(self.base_url)
+            if not parsed.hostname or parsed.scheme not in {"http", "https"} or parsed.username is not None:
+                raise ValueError("matching.llm_judge.runtime.base_url must be an HTTP(S) endpoint")
+            if vendor := _HOST_PROVIDERS.get(parsed.hostname):
+                _validate_llm_judge_provider_base_url(
+                    provider=vendor,
+                    base_url=self.base_url,
+                    field_path="matching.llm_judge.runtime",
+                )
         if int(self.timeout_seconds) <= 0:
             raise ValueError("matching.llm_judge.runtime.timeout_seconds must be positive")
         if int(self.max_input_tokens) <= 0:
@@ -1360,24 +1375,13 @@ def _apply_llm_judge_provider_api_key_override(data: Dict[str, Any]) -> None:
         .lower()
     )
 
-    provider_api_key = None
-    base_url_host = _base_url_host(base_url)
-    if base_url_host == "integrate.api.nvidia.com":
-        provider_api_key = os.environ.get("NVIDIA_API_KEY")
-    elif base_url_host == "api.cerebras.ai":
-        provider_api_key = os.environ.get("CEREBRAS_API_KEY")
-    elif base_url_host == "api.groq.com":
-        provider_api_key = os.environ.get("GROQ_API_KEY")
-    elif base_url:
-        # A custom endpoint requires a dedicated key. Never infer one from an alias.
+    # A custom endpoint requires a dedicated key. Never infer one from an alias.
+    if base_url:
+        provider = _HOST_PROVIDERS.get(_base_url_host(base_url), "")
+    if provider not in _VENDOR_HOSTS:
         return
-    elif provider == "nvidia":
-        provider_api_key = os.environ.get("NVIDIA_API_KEY")
-    elif provider == "cerebras":
-        provider_api_key = os.environ.get("CEREBRAS_API_KEY")
-    elif provider == "groq":
-        provider_api_key = os.environ.get("GROQ_API_KEY")
 
+    provider_api_key = os.environ.get(f"{provider.upper()}_API_KEY")
     if provider_api_key:
         _set_nested(data, ["matching", "llm_judge", "runtime", "api_key"], provider_api_key)
 

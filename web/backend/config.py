@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.config_loader import (
     DEFAULT_ENV_MAPPINGS,
@@ -37,6 +37,8 @@ class WebConfig(BaseModel):
 
 class AppConfig(BaseModel):
     """Main application configuration."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     database: DatabaseConfig = Field(
         default_factory=lambda: DatabaseConfig(

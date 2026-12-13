@@ -68,18 +68,52 @@ def test_vendor_keys_never_follow_custom_urls(url: str, monkeypatch: pytest.Monk
     monkeypatch.setenv("GROQ_API_KEY", "vendor-key")
     runtime = apply_env_overrides({})["matching"]["llm_judge"]["runtime"]
     assert "api_key" not in runtime
-    for model in (LlmJudgeRuntimeConfig, LlmJudgeProviderRuntimeConfig):
-        with pytest.raises(ValidationError, match="api.groq.com") as exc:
-            model(provider="groq", base_url=url, api_key="vendor-key")
-        assert "vendor-key" not in str(exc.value)
+    with pytest.raises(ValidationError, match="api.groq.com") as exc:
+        LlmJudgeProviderRuntimeConfig(provider="groq", base_url=url, api_key="vendor-key")
+    assert "vendor-key" not in str(exc.value)
+    if url != "https://proxy.example.org/v1":
+        with pytest.raises(ValidationError):
+            LlmJudgeRuntimeConfig.model_validate(runtime)
 
 
-def test_proxy_uses_its_dedicated_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_AS_A_JUDGE_PROVIDER", "openai_compatible")
+@pytest.mark.parametrize("provider", ["openai_compatible", "cerebras"])
+def test_proxy_uses_its_dedicated_key(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_AS_A_JUDGE_PROVIDER", provider)
     monkeypatch.setenv("LLM_AS_A_JUDGE_BASE_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("LLM_AS_A_JUDGE_API_KEY", "proxy-key")
     raw = apply_env_overrides({})["matching"]["llm_judge"]["runtime"]
     assert LlmJudgeRuntimeConfig.model_validate(raw).api_key == "proxy-key"
+
+
+def test_implicit_provider_chain_key_requires_its_vendor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "vendor-key")
+    with pytest.raises(ValidationError, match="api.groq.com"):
+        LlmJudgeProviderRuntimeConfig(
+            provider="openai_compatible",
+            base_url="https://proxy.example.org/v1",
+            api_key_env="GROQ_API_KEY",
+        )
+
+
+def test_judge_runtime_matches_explicit_vendor_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_AS_A_JUDGE_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_AS_A_JUDGE_PROVIDER", "cerebras")
+    monkeypatch.setenv("LLM_AS_A_JUDGE_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-key")
+    raw = apply_env_overrides({})["matching"]["llm_judge"]["runtime"]
+    assert LlmJudgeRuntimeConfig.model_validate(raw).api_key == "groq-key"
+
+
+def test_web_configuration_validation_hides_private_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    from web.backend.config import AppConfig as WebConfig
+
+    with pytest.raises(ValidationError) as exc:
+        WebConfig.model_validate({"matching": {"llm_judge": {"runtime": {
+            "api_key": "private-value",
+            "base_url": "http://api.groq.com/v1",
+        }}}})
+    assert "private-value" not in str(exc.value)
 
 
 def test_default_providers_follow_current_environment(monkeypatch: pytest.MonkeyPatch) -> None:
