@@ -1,9 +1,12 @@
 import logging
 from dataclasses import dataclass
 from typing import List, Optional, Dict, Any, Tuple
-from sqlalchemy import select, delete
+
+from sqlalchemy import delete, or_, select
 
 from core.embedding_contract import LEGACY_EMBEDDING_SPACE, current_embedding_space
+from core.utils import cosine_similarity_from_distance
+from database.database import RLS_USER_INFO_KEY, current_database_user_id
 from database.models import (
     StructuredResume,
     ResumeSectionEmbedding,
@@ -17,7 +20,6 @@ from database.models import (
     RESUME_UPLOAD_READY,
 )
 from database.repositories.base import BaseRepository
-from core.utils import cosine_similarity_from_distance
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,31 @@ class ResumeUploadCreateParams:
 
 
 class ResumeRepository(BaseRepository):
+    def _context_owner(self) -> Optional[str]:
+        info = self.db.info
+        if isinstance(info, dict) and RLS_USER_INFO_KEY in info:
+            return info[RLS_USER_INFO_KEY]
+        return current_database_user_id()
+
+    def _write_owner(self, owner_id: Any) -> Any:
+        owner_id = owner_id or SYSTEM_OWNER_ID
+        context_owner = self._context_owner()
+        if context_owner is not None and str(context_owner) != str(owner_id):
+            raise ValueError("Resume owner mismatch")
+        return owner_id
+
+    def _check_embedding_owner(self, resume_fingerprint: str, owner_id: Any) -> None:
+        """Reject a mismatched worker payload before replacing any vectors."""
+        conflict = or_(*(
+            select(model.owner_id).where(
+                model.resume_fingerprint == resume_fingerprint,
+                model.owner_id != owner_id,
+            ).exists()
+            for model in (StructuredResume, ResumeProcessingState)
+        ))
+        if self.db.scalar(select(conflict)):
+            raise ValueError("Resume owner mismatch")
+
     def get_resume_processing_state(
         self,
         resume_fingerprint: str
@@ -157,7 +184,7 @@ class ResumeRepository(BaseRepository):
         user_safe_message: Optional[str] = None,
         failure_debug_context: Optional[Dict[str, Any]] = None,
     ) -> ResumeUpload:
-        upload = self.get_resume_upload(upload_id)
+        upload = self.get_resume_upload(upload_id, owner_id=self._context_owner())
         if upload is None:
             raise ValueError(f"Resume upload not found: {upload_id}")
 
@@ -190,8 +217,10 @@ class ResumeRepository(BaseRepository):
         retryable: Optional[bool] = None,
         user_safe_message: Optional[str] = None,
     ) -> ResumeProcessingState:
-        owner_id = owner_id or SYSTEM_OWNER_ID
+        owner_id = self._write_owner(owner_id)
         state = self.get_resume_processing_state(resume_fingerprint)
+        if state is not None and str(state.owner_id) != str(owner_id):
+            raise ValueError("Resume owner mismatch")
         if state is None:
             state = ResumeProcessingState(
                 owner_id=owner_id,
@@ -201,7 +230,6 @@ class ResumeRepository(BaseRepository):
             )
             self.db.add(state)
 
-        state.owner_id = owner_id
         state.fingerprint_version = fingerprint_version
         state.processing_status = status
         state.last_error = error
@@ -288,14 +316,15 @@ class ResumeRepository(BaseRepository):
         extraction_warnings: Optional[List[str]] = None,
         fingerprint_version: int = RESUME_FINGERPRINT_VERSION,
     ) -> StructuredResume:
-        owner_id = owner_id or SYSTEM_OWNER_ID
+        owner_id = self._write_owner(owner_id)
         stmt = select(StructuredResume).where(
             StructuredResume.resume_fingerprint == resume_fingerprint
         )
         existing = self.db.execute(stmt).scalar_one_or_none()
 
-        if existing:
-            existing.owner_id = owner_id
+        if existing is not None:
+            if str(existing.owner_id) != str(owner_id):
+                raise ValueError("Resume owner mismatch")
             existing.fingerprint_version = fingerprint_version
             existing.extracted_data = extracted_data
             existing.total_experience_years = total_experience_years
@@ -325,11 +354,15 @@ class ResumeRepository(BaseRepository):
         owner_id: Any = SYSTEM_OWNER_ID,
         fingerprint_version: int = RESUME_FINGERPRINT_VERSION,
     ) -> List[ResumeSectionEmbedding]:
-        owner_id = owner_id or SYSTEM_OWNER_ID
+        owner_id = self._write_owner(owner_id)
+        if sections:
+            self._check_embedding_owner(resume_fingerprint, owner_id)
+        embedding_space = current_embedding_space()
         self.db.execute(
             delete(ResumeSectionEmbedding).where(
+                ResumeSectionEmbedding.owner_id == owner_id,
                 ResumeSectionEmbedding.resume_fingerprint == resume_fingerprint,
-                ResumeSectionEmbedding.embedding_space == current_embedding_space(),
+                ResumeSectionEmbedding.embedding_space == embedding_space,
             )
         )
 
@@ -344,7 +377,7 @@ class ResumeRepository(BaseRepository):
                 source_text=section['source_text'],
                 source_data=section['source_data'],
                 embedding=section['embedding'],
-                embedding_space=current_embedding_space(),
+                embedding_space=embedding_space,
                 query_embedding=section.get('query_embedding'),
             )
             self.db.add(record)
@@ -390,11 +423,15 @@ class ResumeRepository(BaseRepository):
         owner_id: Any = SYSTEM_OWNER_ID,
         fingerprint_version: int = RESUME_FINGERPRINT_VERSION,
     ) -> List[ResumeEvidenceUnitEmbedding]:
-        owner_id = owner_id or SYSTEM_OWNER_ID
+        owner_id = self._write_owner(owner_id)
+        if evidence_units:
+            self._check_embedding_owner(resume_fingerprint, owner_id)
+        embedding_space = current_embedding_space()
         self.db.execute(
             delete(ResumeEvidenceUnitEmbedding).where(
+                ResumeEvidenceUnitEmbedding.owner_id == owner_id,
                 ResumeEvidenceUnitEmbedding.resume_fingerprint == resume_fingerprint,
-                ResumeEvidenceUnitEmbedding.embedding_space == current_embedding_space(),
+                ResumeEvidenceUnitEmbedding.embedding_space == embedding_space,
             )
         )
 
@@ -409,7 +446,7 @@ class ResumeRepository(BaseRepository):
                 source_section=unit.get('source_section'),
                 tags=unit.get('tags', {}),
                 embedding=unit['embedding'],
-                embedding_space=current_embedding_space(),
+                embedding_space=embedding_space,
                 years_value=unit.get('years_value'),
                 years_context=unit.get('years_context'),
                 is_total_years_claim=unit.get('is_total_years_claim', False),

@@ -96,6 +96,7 @@ def test_set_resume_processing_state_creates_new_row():
 def test_set_resume_processing_state_updates_existing_row():
     db = MagicMock()
     existing = SimpleNamespace(
+        owner_id=UUID("00000000-0000-0000-0000-000000000001"),
         resume_fingerprint="fp-existing",
         processing_status="extracting",
         last_error=None,

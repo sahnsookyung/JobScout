@@ -255,6 +255,7 @@ class TestMultiEmbeddingMatching:
         
         # Mock execute result
         mock_db.execute.return_value = Mock() # for delete
+        mock_db.scalar.return_value = False  # no conflicting resume owner
         
         result = repo.save_resume_section_embeddings(
             resume_fingerprint="resume-123",

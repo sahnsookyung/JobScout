@@ -4,11 +4,12 @@ import pytest
 from unittest.mock import MagicMock
 
 from database.repositories.resume import ResumeRepository
-from database.models import StructuredResume, ResumeSectionEmbedding, ResumeEvidenceUnitEmbedding, ResumeUpload
+from database.models import SYSTEM_OWNER_ID, StructuredResume, ResumeSectionEmbedding, ResumeEvidenceUnitEmbedding, ResumeUpload
 
 
 def make_repo():
     mock_db = MagicMock()
+    mock_db.scalar.return_value = False
     return ResumeRepository(mock_db), mock_db
 
 
@@ -103,7 +104,7 @@ class TestSaveStructuredResume:
 
     def test_updates_existing_record(self):
         repo, mock_db = make_repo()
-        existing = MagicMock(spec=StructuredResume)
+        existing = MagicMock(spec=StructuredResume, owner_id=SYSTEM_OWNER_ID)
         mock_db.execute.return_value.scalar_one_or_none.return_value = existing
 
         repo.save_structured_resume("fp-1", {"name": "Bob"}, total_experience_years=5.0)
@@ -120,7 +121,9 @@ class TestSaveStructuredResume:
 
     def test_flushes_after_update(self):
         repo, mock_db = make_repo()
-        mock_db.execute.return_value.scalar_one_or_none.return_value = MagicMock(spec=StructuredResume)
+        mock_db.execute.return_value.scalar_one_or_none.return_value = MagicMock(
+            spec=StructuredResume, owner_id=SYSTEM_OWNER_ID,
+        )
         repo.save_structured_resume("fp-1", {})
         mock_db.flush.assert_called_once()
 
@@ -133,7 +136,7 @@ class TestSaveStructuredResume:
 
     def test_returns_existing_when_updating(self):
         repo, mock_db = make_repo()
-        existing = MagicMock(spec=StructuredResume)
+        existing = MagicMock(spec=StructuredResume, owner_id=SYSTEM_OWNER_ID)
         mock_db.execute.return_value.scalar_one_or_none.return_value = existing
         result = repo.save_structured_resume("fp-1", {})
         assert result is existing
