@@ -23,7 +23,14 @@ from core.redis_streams import (
     STREAM_EXTRACTION_BATCH,
     enqueue_job,
 )
-from core.scraper.jobspy_client import JobSpyTaskError
+from core.operational_alerts import report_incident
+from core.scraper.jobspy_client import (
+    JobSpyTaskError,
+    iter_scraper_sites,
+    jobspy_failure_class,
+    jobspy_failure_message,
+    jobspy_retry_after_seconds,
+)
 from database.database import current_database_tenant_id
 from services.orchestrator.batch_stage_queue import BatchStageQueueService
 from services.orchestrator.pipeline_runs import PipelineRunService
@@ -174,10 +181,7 @@ class ScrapePipelineService:
                 raise
             except Exception as exc:
                 if attempt == max_retries - 1:
-                    self.logger.exception(
-                        "Scraper retry exhausted for task %s",
-                        task_id,
-                    )
+                    self.logger.error("Scraper retries exhausted (%s)", jobspy_failure_class(exc))
                     raise
                 interval_index = min(attempt, len(self.retry_intervals) - 1)
                 wait_time = self.retry_intervals[interval_index] * random.uniform(0.5, 1.5)
@@ -186,7 +190,7 @@ class ScrapePipelineService:
                     attempt + 1,
                     max_retries,
                     scraper_cfg.site_type,
-                    exc,
+                    jobspy_failure_class(exc),
                     wait_time,
                 )
                 await asyncio.sleep(wait_time)
@@ -219,21 +223,28 @@ class ScrapePipelineService:
                 "jobs_imported": 0,
                 "ingest_failed": 0,
                 "ingest_errors": [],
+                "skipped": True,
                 "error": "skipped: lock held",
             }
 
+        error = ""
+        failure_class = None
+        retry_after = None
         try:
             await self.update_scraper_status(redis_client, scraper_id, "running")
             task_id = await _run_sync_call(ctx.jobspy_client.submit_scrape, scraper_cfg)
             if not task_id:
                 self.logger.warning("No task_id from scraper %s", scraper_id)
+                error = "no task_id"
+                failure_class = "invalid_response"
                 return {
                     "scraper_id": scraper_id,
                     "jobs_scraped": 0,
                     "jobs_imported": 0,
                     "ingest_failed": 0,
                     "ingest_errors": [],
-                    "error": "no task_id",
+                    "error": error,
+                    "failure_class": failure_class,
                 }
 
             jobs = await self.wait_for_scrape_with_retry(
@@ -248,37 +259,51 @@ class ScrapePipelineService:
                     try:
                         await _run_sync_call(_ingest_scraped_job, ctx, job, scraper_id)
                         jobs_imported += 1
-                    except Exception as exc:
-                        ingest_errors.append(f"job {index}: {exc}")
-                        self.logger.exception("Ingest failed for %s job %s", scraper_id, index)
+                    except Exception:
+                        ingest_errors.append(f"job {index}: import failed")
+                        self.logger.error("Ingest failed for %s job %s", scraper_id, index)
 
             self.logger.info("Scraped %s jobs from %s", len(jobs), scraper_id)
             ingest_failed = len(ingest_errors)
+            if ingest_failed:
+                error = f"ingest failed for {ingest_failed} of {len(jobs)} jobs"
+                failure_class = "ingest_failed"
             return {
                 "scraper_id": scraper_id,
                 "jobs_scraped": len(jobs),
                 "jobs_imported": jobs_imported,
                 "ingest_failed": ingest_failed,
                 "ingest_errors": ingest_errors,
-                "error": (
-                    f"ingest failed for {ingest_failed} of {len(jobs)} jobs"
-                    if ingest_failed
-                    else None
-                ),
+                "error": error or None,
+                "failure_class": failure_class,
             }
         except Exception as exc:
-            self.logger.exception("Scraper %s failed", scraper_id)
+            failure_class = jobspy_failure_class(exc)
+            error = jobspy_failure_message(exc)
+            retry_after = jobspy_retry_after_seconds(exc)
+            self.logger.error("Scraper %s failed (%s)", scraper_id, failure_class)
             return {
                 "scraper_id": scraper_id,
                 "jobs_scraped": 0,
                 "jobs_imported": 0,
                 "ingest_failed": 0,
                 "ingest_errors": [],
-                "error": str(exc),
+                "error": error,
+                "failure_class": failure_class,
+                "retry_after_seconds": retry_after,
             }
         finally:
-            await self.release_scraper_lock(redis_client, lock_key, owner_id)
-            await self.update_scraper_status(redis_client, scraper_id, "idle", "")
+            try:
+                await self.update_scraper_status(
+                    redis_client, scraper_id, "failed" if error else "idle", error,
+                )
+            finally:
+                await self.release_scraper_lock(redis_client, lock_key, owner_id)
+                if failure_class:
+                    await asyncio.to_thread(
+                        report_incident, "scraper", failure_class, provider="jobspy",
+                        retry_after_seconds=retry_after,
+                    )
 
     async def run_all_scrapers(
         self,
@@ -290,7 +315,7 @@ class ScrapePipelineService:
         results_by_scraper: List[Dict[str, Any]] = []
         errors: List[str] = []
 
-        for scraper_cfg in ctx.config.scrapers:
+        for scraper_cfg in iter_scraper_sites(ctx.config.scrapers):
             if not getattr(scraper_cfg, "enabled", True):
                 result = {
                     "scraper_id": str(scraper_cfg.site_type[0]),
@@ -307,11 +332,19 @@ class ScrapePipelineService:
             results_by_scraper.append(result)
             total_scraped += int(result.get("jobs_scraped", 0) or 0)
             total_jobs += int(result.get("jobs_imported", result.get("jobs_scraped", 0)) or 0)
-            if result["error"]:
+            if result["error"] and not result.get("skipped"):
                 errors.append(f"{result['scraper_id']}: {result['error']}")
 
         record_jobs_imported(total_jobs)
+        attempted = [item for item in results_by_scraper if not item.get("skipped")]
+        if errors:
+            outcome = "partial_failure" if total_jobs or len(errors) < len(attempted) else "failed"
+        elif not attempted:
+            outcome = "skipped"
+        else:
+            outcome = "success" if total_jobs else "empty"
         return {
+            "outcome": outcome,
             "total_jobs": total_jobs,
             "total_scraped": total_scraped,
             "results_by_scraper": results_by_scraper,
@@ -758,8 +791,8 @@ class ScrapePipelineService:
     def _scraper_count(ctx: AppContext) -> int:
         scrapers = getattr(getattr(ctx, "config", None), "scrapers", None)
         try:
-            return len(scrapers or [])
-        except TypeError:
+            return sum(1 for _ in iter_scraper_sites(scrapers or []))
+        except (AttributeError, TypeError):
             return 0
 
     async def start_durable_stage(

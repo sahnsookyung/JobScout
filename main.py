@@ -18,6 +18,13 @@ from typing import Optional
 
 from core.config_loader import load_config
 from core.app_context import AppContext
+from core.operational_alerts import report_incident
+from core.scraper.jobspy_client import (
+    JobSpyTaskError,
+    iter_scraper_sites,
+    jobspy_failure_class,
+    jobspy_retry_after_seconds,
+)
 from core.logging_utils import (
     is_nul_filter_active,
     setup_logging as setup_shared_logging,
@@ -117,14 +124,16 @@ def run_job_etl(ctx: AppContext, stop_event: threading.Event) -> None:
     logger.info("=== JOB ETL STEP 1: Gathering Jobs ===")
     total_jobs_gathered = 0
 
-    for scraper_cfg in ctx.config.scrapers:
+    for scraper_cfg in iter_scraper_sites(ctx.config.scrapers):
         if stop_event.is_set():
             break
+        if not getattr(scraper_cfg, "enabled", True):
+            continue
 
         try:
             task_id = ctx.jobspy_client.submit_scrape(scraper_cfg)
             if not task_id:
-                continue
+                raise JobSpyTaskError("Missing task id", failure_class="invalid_response")
 
             # Get per-scraper request timeout (for both submit and polling)
             request_timeout = getattr(scraper_cfg, 'request_timeout', None)
@@ -132,12 +141,15 @@ def run_job_etl(ctx: AppContext, stop_event: threading.Event) -> None:
             jobs = ctx.jobspy_client.wait_for_result(
                 task_id,
                 request_timeout_s=request_timeout,
-                stop_event=stop_event
+                stop_event=stop_event,
+                raise_on_failure=True,
             )
 
             if jobs:
-                site_name = str(scraper_cfg.site_type)
+                sites = scraper_cfg.site_type
+                site_name = sites[0] if isinstance(sites, list) else sites
                 logger.info(f"Processing {len(jobs)} jobs for {site_name}")
+                ingest_failed = False
                 for job in jobs:
                     if stop_event.is_set():
                         break
@@ -145,10 +157,17 @@ def run_job_etl(ctx: AppContext, stop_event: threading.Event) -> None:
                         with job_uow() as repo:
                             ctx.job_etl_service.ingest_one(repo, job, site_name)
                     except Exception:
-                        logger.exception("Ingest failed for site=%s", site_name)
+                        ingest_failed = True
+                        logger.error("Ingest failed for site=%s", site_name)
+                if ingest_failed:
+                    report_incident("scraper", "ingest_failed", provider="jobspy")
                 total_jobs_gathered += len(jobs)
         except Exception as e:
-            logger.error(f"Error processing scraper {scraper_cfg.site_type}: {e}")
+            kind = jobspy_failure_class(e)
+            logger.error("Error processing scraper %s (%s)", scraper_cfg.site_type, kind)
+            report_incident(
+                "scraper", kind, provider="jobspy", retry_after_seconds=jobspy_retry_after_seconds(e),
+            )
             logger.error("→ Check if JobSpy service is running")
             logger.error("→ Verify scraper configuration in config.yaml")
 

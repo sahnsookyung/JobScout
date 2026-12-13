@@ -4059,7 +4059,8 @@ class TestScrapeSingleScraper:
 
         assert result["scraper_id"] == "tokyodev"
         assert result["jobs_scraped"] == 0
-        assert "Network error" in result["error"]
+        assert result["failure_class"] == "scrape_failed"
+        assert "Network error" not in result["error"]
 
     @pytest.mark.asyncio
     async def test_scraper_exception_during_ingest(self, mock_redis_client, mock_scraper_cfg, mock_ctx):
@@ -4090,7 +4091,8 @@ class TestScrapeSingleScraper:
         assert result["jobs_scraped"] == 3
         assert result["jobs_imported"] == 2
         assert result["ingest_failed"] == 1
-        assert result["ingest_errors"] == ["job 2: bad source payload"]
+        assert result["ingest_errors"] == ["job 2: import failed"]
+        assert result["failure_class"] == "ingest_failed"
         assert result["error"] == "ingest failed for 1 of 3 jobs"
 
     @pytest.mark.asyncio

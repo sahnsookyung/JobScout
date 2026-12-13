@@ -199,6 +199,7 @@ class TestCheckHealth:
         client.session.get.assert_called_once_with(
             "http://jobspy:8000/health",
             timeout=0.5,
+            allow_redirects=False,
         )
 
     def test_check_health_reports_http_unavailable(self):

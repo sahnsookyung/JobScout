@@ -140,13 +140,13 @@ def test_run_job_etl_logs_scraper_and_ingest_failures_then_aborts_without_orches
 
     with (
         patch.object(legacy_main, "job_uow", return_value=_context_manager(repo)),
-        patch.object(legacy_main.logger, "exception") as log_exception,
+        patch.object(legacy_main, "report_incident") as report,
         patch.object(legacy_main.orchestrator_client, "start_stage") as start_stage,
         patch.dict("os.environ", {"ORCHESTRATOR_URL": ""}, clear=False),
     ):
         legacy_main.run_job_etl(ctx, threading.Event())
 
-    log_exception.assert_called_once()
+    assert [item.args[1] for item in report.call_args_list] == ["scrape_failed", "ingest_failed"]
     start_stage.assert_not_called()
 
 

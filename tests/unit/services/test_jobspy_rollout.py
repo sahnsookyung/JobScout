@@ -1,9 +1,10 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from core.config_loader import ScraperConfig
+from core.scraper.jobspy_client import JobSpyClient
 from services.orchestrator.main import _validate_enabled_jobspy_scrapers
 from services.orchestrator.scrape_pipeline import ScrapePipelineService
 
@@ -73,3 +74,48 @@ def test_enabled_jobspy_sources_require_url_and_token() -> None:
         )
     )
     _validate_enabled_jobspy_scrapers(configured)
+
+
+@pytest.mark.asyncio
+async def test_one_failed_site_does_not_discard_other_imports_or_leak_details(caplog) -> None:
+    cfg = ScraperConfig(site_type=["tokyodev", "japandev"], search_term="engineer")
+    redis = AsyncMock()
+    with (
+        JobSpyClient() as client,
+        patch("services.orchestrator.scrape_pipeline.report_incident") as report,
+        patch("services.orchestrator.scrape_pipeline._ingest_scraped_job") as ingest,
+    ):
+        client.submit_scrape = Mock(side_effect=["first", "second"])
+        client._poll_status = Mock(side_effect=[
+            {"status": "failed", "error": "429 for private-url", "retry_after_seconds": 8},
+            {"status": "completed", "data": [{"title": "Engineer"}]},
+        ])
+        ctx = SimpleNamespace(config=SimpleNamespace(scrapers=[cfg]), jobspy_client=client)
+        result = await _service().run_all_scrapers(ctx, redis)
+
+    assert cfg.site_type == ["tokyodev", "japandev"]
+    assert [call.args[0].site_type for call in client.submit_scrape.call_args_list] == [
+        ["tokyodev"], ["japandev"],
+    ]
+    assert result["outcome"] == "partial_failure"
+    assert result["total_scraped"] == result["total_jobs"] == 1
+    assert result["results_by_scraper"][0]["failure_class"] == "rate_limited"
+    assert "private-url" not in str(result) + caplog.text + str(redis.hset.await_args_list)
+    assert [call.kwargs["mapping"]["state"] for call in redis.hset.await_args_list] == [
+        "running", "failed", "running", "idle",
+    ]
+    ingest.assert_called_once_with(ctx, {"title": "Engineer"}, "japandev")
+    report.assert_called_once_with("scraper", "rate_limited", provider="jobspy", retry_after_seconds=8)
+
+
+@pytest.mark.asyncio
+async def test_empty_success_reports_no_incident() -> None:
+    client = Mock()
+    client.wait_for_result.return_value = []
+    cfg = ScraperConfig(site_type=["tokyodev"])
+    ctx = SimpleNamespace(config=SimpleNamespace(scrapers=[cfg]), jobspy_client=client)
+    with patch("services.orchestrator.scrape_pipeline.report_incident") as report:
+        result = await _service().run_all_scrapers(ctx, AsyncMock())
+    assert result["outcome"] == "empty"
+    assert result["errors"] == []
+    report.assert_not_called()
